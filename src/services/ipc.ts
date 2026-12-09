@@ -288,6 +288,36 @@ export const runMailAi = (task: "summarize" | "translate" | "draft_reply", messa
 
 export const polishDraft = (body: string) => tauriInvoke<string>("ai_polish", { body });
 
+export interface MobileSyncResult {
+  accountId: string;
+  newMessages: number;
+  cancelled?: boolean;
+  error?: string | null;
+}
+
+export const completeMobileOAuth = (callbackUrl: string) =>
+  tauriInvoke<void>("complete_mobile_oauth", { callbackUrl });
+
+export const syncMobileIncremental = (accountId: string) =>
+  tauriInvoke<MobileSyncResult>("sync_mobile_incremental", { accountId });
+
+export const cancelMobileSync = (accountId: string) =>
+  tauriInvoke<boolean>("cancel_mobile_sync", { accountId });
+
+export async function listenMobileDeepLink(
+  onUrl: (url: string) => void,
+): Promise<() => void> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<string | string[]>("deep-link://new-url", ({ payload }) => {
+    const urls = Array.isArray(payload) ? payload : [payload];
+    for (const url of urls) {
+      if (typeof url === "string" && url.startsWith("mailhub://")) {
+        onUrl(url);
+      }
+    }
+  });
+}
+
 export function ipcError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

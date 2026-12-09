@@ -108,7 +108,7 @@ export function SettingsModal() {
   return (
     <div
       onClick={(e) => e.target === e.currentTarget && close()}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/50 p-2 backdrop-blur-[2px] sm:items-center sm:p-5"
     >
       <div className="flex max-h-[88vh] w-full max-w-[660px] flex-col overflow-hidden rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] shadow-2xl">
         <div className="flex items-center justify-between border-b border-[var(--border)] px-4.5 py-3.5 text-[14.5px] font-bold">
@@ -122,8 +122,8 @@ export function SettingsModal() {
           </button>
         </div>
 
-        <div className="grid min-h-[340px] grid-cols-[150px_1fr] gap-4 overflow-y-auto p-4.5">
-          <div className="flex flex-col gap-1 border-r border-[var(--border)] pr-3">
+        <div className="grid min-h-[340px] grid-cols-1 gap-4 overflow-y-auto p-4 sm:grid-cols-[150px_1fr] sm:p-4.5">
+          <div className="flex flex-row gap-1 overflow-x-auto border-b border-[var(--border)] pb-2 sm:flex-col sm:border-r sm:border-b-0 sm:pr-3 sm:pb-0">
             {(
               [
                 ["appearance", "🎨 外观与布局"],

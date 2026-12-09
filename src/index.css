@@ -128,3 +128,11 @@ body {
   margin: 6px 0;
   border: 1px solid var(--border);
 }
+
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}

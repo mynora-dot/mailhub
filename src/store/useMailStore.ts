@@ -3,10 +3,12 @@
 import { create } from "zustand";
 import { INITIAL_ACCOUNTS, INITIAL_EMAILS } from "@/data/mockData";
 import {
-  addDesktopAccount, AI_PRESETS, getAppPreferences, getSidebarCounts, ipcError,
-  isTauriRuntime, listenMailEvents, listMessagesPaged, saveAppPreferences,
-  searchEmailsPaged, tauriInvoke,
+  addDesktopAccount, AI_PRESETS, cancelMobileSync, completeMobileOAuth,
+  getAppPreferences, getSidebarCounts, ipcError, isTauriRuntime, listenMailEvents,
+  listenMobileDeepLink, listMessagesPaged, saveAppPreferences, searchEmailsPaged,
+  syncMobileIncremental, tauriInvoke,
 } from "@/services/ipc";
+import { isMobilePlatform } from "@/hooks/useIsMobile";
 import type {
   AccountChanges, AppPreferences, AttachmentMeta, ConnectedAccount, InlineAttachment,
   MessageSummary, MessageThread, OutgoingAttachment, OutgoingMail, SidebarCounts, SyncResult,
@@ -115,6 +117,7 @@ interface MailState {
   updateAccount: (id: string, changes: AccountChanges) => Promise<void>;
   setAccountProxy: (id: string, enabled: boolean) => Promise<void>;
   triggerSync: () => void;
+  cancelSync: () => void;
 
   // Compose & Drafts
   openCompose: (init?: ComposeInit) => void;
@@ -403,6 +406,8 @@ export const useMailStore = create<MailState>((set, get) => ({
       }
     }, 700);
   },
+
+  cancelSync: () => set({ syncing: false }),
 
   openCompose: (init) => set({ composeOpen: true, composeInit: init ?? null }),
   closeCompose: () => set({ composeOpen: false, composeInit: null }),
@@ -754,6 +759,19 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
       get().showToast(`${account?.name ?? "邮箱"}收到 ${messageIds.length} 封新邮件`);
       scheduleRefresh();
     }).then((dispose) => { if (disposed) dispose(); else unlisten.push(dispose); }).catch(errorToast);
+    if (isMobilePlatform()) {
+      void listenMobileDeepLink((callbackUrl) => {
+        void completeMobileOAuth(callbackUrl)
+          .then(() => {
+            get().showToast("OAuth2 授权回调已完成");
+            scheduleRefresh(0);
+          })
+          .catch(errorToast);
+      }).then((dispose) => {
+        if (disposed) dispose();
+        else unlisten.push(dispose);
+      }).catch(() => {});
+    }
     scheduleRefresh(0);
   });
   import.meta.hot?.dispose(() => {
@@ -932,9 +950,38 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
     },
     triggerSync: () => {
       if (manualSync) return;
-      if (!get().accounts.length) { get().showToast("请先添加邮箱账号"); return; }
+      const accounts = get().accounts;
+      if (!accounts.length) { get().showToast("请先添加邮箱账号"); return; }
       manualSync = true;
       set({ syncing: true });
+      if (isMobilePlatform()) {
+        const targets = get().accountId === "all"
+          ? accounts.map((a) => a.id)
+          : [get().accountId];
+        void proxyWrite
+          .then(async () => {
+            let totalNew = 0;
+            let failures = 0;
+            for (const id of targets) {
+              try {
+                const res = await syncMobileIncremental(id);
+                totalNew += res.newMessages ?? 0;
+                if (res.error) failures += 1;
+              } catch {
+                failures += 1;
+              }
+            }
+            if (failures) get().showToast(`增量同步完成，${failures} 个账号异常`);
+            else get().showToast(totalNew ? `增量同步完成，收到 ${totalNew} 封新邮件` : "已是最新邮件");
+            scheduleRefresh(0);
+          })
+          .catch(errorToast)
+          .finally(() => {
+            manualSync = false;
+            set({ syncing: activeSync.size > 0 });
+          });
+        return;
+      }
       void proxyWrite.then(() => tauriInvoke<SyncResult[]>("sync_all_accounts")).then((results) => {
         const failed = results.filter((result) => result.error);
         if (failed.length) get().showToast(`${failed.length} 个账号同步失败 · ${failed[0].error}`);
@@ -944,6 +991,18 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
         manualSync = false;
         set({ syncing: activeSync.size > 0 });
       });
+    },
+    cancelSync: () => {
+      if (!isMobilePlatform()) return;
+      const targets = get().accountId === "all"
+        ? get().accounts.map((a) => a.id)
+        : [get().accountId];
+      for (const id of targets) {
+        void cancelMobileSync(id).catch(() => {});
+      }
+      manualSync = false;
+      set({ syncing: false });
+      get().showToast("已取消同步");
     },
     openCompose: (init) => {
       const version = ++composeVersion;

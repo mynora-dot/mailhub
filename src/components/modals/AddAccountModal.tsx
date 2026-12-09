@@ -156,7 +156,7 @@ export function AddAccountModal() {
   return (
     <div
       onClick={(e) => e.target === e.currentTarget && close()}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/50 p-2 backdrop-blur-[2px] sm:items-center sm:p-5"
     >
       <div className="flex max-h-[88vh] w-full max-w-[580px] flex-col overflow-hidden rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] shadow-2xl">
         <div className="flex items-center justify-between border-b border-[var(--border)] px-4.5 py-3.5 text-[14.5px] font-bold">
@@ -175,7 +175,7 @@ export function AddAccountModal() {
             <label className="mb-1.5 block text-[12px] font-semibold text-[var(--text-secondary)]">
               快捷选择服务商模板
             </label>
-            <div className="grid grid-cols-4 gap-1.5">
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
               {PROVIDER_PRESETS.map((p) => (
                 <button
                   key={p.id}

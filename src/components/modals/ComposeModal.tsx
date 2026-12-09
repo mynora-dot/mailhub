@@ -330,7 +330,7 @@ export function ComposeModal() {
   return (
     <div
       onClick={(e) => e.target === e.currentTarget && closeCompose()}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/50 p-2 backdrop-blur-[2px] sm:items-center sm:p-5"
     >
       <div
         onDragOver={(e) => {

@@ -3,6 +3,8 @@ import { Titlebar } from "@/components/Titlebar";
 import { Sidebar } from "@/components/Sidebar";
 import { MailList, useFilteredEmails } from "@/components/MailList";
 import { MailReader } from "@/components/MailReader";
+import { MobileShell } from "@/components/mobile/MobileShell";
+import { useIsMobile } from "@/hooks/useIsMobile";
 import { AddAccountModal } from "@/components/modals/AddAccountModal";
 import { ComposeModal } from "@/components/modals/ComposeModal";
 import { CommandPalette } from "@/components/modals/CommandPalette";
@@ -26,6 +28,7 @@ export default function App() {
   const openPreview = useMailStore((s) => s.openPreview);
 
   const visibleEmails = useFilteredEmails();
+  const isMobile = useIsMobile();
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -102,22 +105,28 @@ export default function App() {
   ]);
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden">
-      <Titlebar />
+    <>
+      {isMobile ? (
+        <MobileShell />
+      ) : (
+        <div className="flex h-screen flex-col overflow-hidden">
+          <Titlebar />
 
-      <main
-        className={`grid min-h-0 flex-1 ${
-          layout === "bottom"
-            ? "grid-cols-[248px_1fr] grid-rows-[46%_54%]"
-            : "grid-cols-[248px_368px_1fr]"
-        }`}
-      >
-        <div className={layout === "bottom" ? "row-span-2 min-h-0 flex flex-col" : "min-h-0 flex flex-col"}>
-          <Sidebar />
+          <main
+            className={`grid min-h-0 flex-1 ${
+              layout === "bottom"
+                ? "grid-cols-[248px_1fr] grid-rows-[46%_54%]"
+                : "grid-cols-[248px_368px_1fr]"
+            }`}
+          >
+            <div className={layout === "bottom" ? "row-span-2 min-h-0 flex flex-col" : "min-h-0 flex flex-col"}>
+              <Sidebar />
+            </div>
+            <MailList />
+            <MailReader />
+          </main>
         </div>
-        <MailList />
-        <MailReader />
-      </main>
+      )}
 
       <AddAccountModal />
       <ComposeModal />
@@ -131,6 +140,6 @@ export default function App() {
           {toast}
         </div>
       )}
-    </div>
+    </>
   );
 }
