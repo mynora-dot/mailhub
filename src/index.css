@@ -1,0 +1,67 @@
+@import "tailwindcss";
+
+:root {
+  --bg-app: #f5f6fa;
+  --bg-sidebar: #edf0f5;
+  --bg-panel: #ffffff;
+  --bg-hover: #f2f4f8;
+  --bg-active: rgba(37, 99, 235, 0.11);
+  --bg-subtle: #f6f7fb;
+  --border: #e3e6ee;
+  --border-strong: #cdd3e0;
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #8690a2;
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --warning: #d97706;
+  --warning-soft: rgba(217, 119, 6, 0.12);
+  --success: #16a34a;
+  --success-soft: rgba(22, 163, 74, 0.12);
+}
+
+[data-theme="dark"] {
+  --bg-app: #0e1016;
+  --bg-sidebar: #141720;
+  --bg-panel: #181c27;
+  --bg-hover: #212636;
+  --bg-active: rgba(59, 130, 246, 0.18);
+  --bg-subtle: #1f2433;
+  --border: #262c3f;
+  --border-strong: #374059;
+  --text-primary: #f3f4f6;
+  --text-secondary: #b6bfd3;
+  --text-muted: #79839b;
+  --accent-soft: rgba(59, 130, 246, 0.2);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}

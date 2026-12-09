@@ -1,0 +1,1029 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>MailHub Mobile — 移动端交互式高保真原型</title>
+  <style>
+    :root {
+      --bg-stage: #e9edf5;
+      --bg-app: #f5f6fa;
+      --bg-panel: #ffffff;
+      --bg-subtle: #f2f4f8;
+      --bg-hover: #eef1f6;
+      --bg-active: rgba(37, 99, 235, 0.12);
+      --border: #e4e7ef;
+      --text-primary: #111827;
+      --text-secondary: #4b5563;
+      --text-muted: #8690a2;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.12);
+      --success: #16a34a;
+      --success-soft: rgba(22, 163, 74, 0.12);
+      --warning: #d97706;
+      --warning-soft: rgba(217, 119, 6, 0.14);
+      --danger: #dc2626;
+      --danger-soft: rgba(220, 38, 38, 0.12);
+    }
+
+    [data-theme="dark"] {
+      --bg-stage: #090b10;
+      --bg-app: #10131a;
+      --bg-panel: #171b26;
+      --bg-subtle: #1f2433;
+      --bg-hover: #252b3d;
+      --bg-active: rgba(59, 130, 246, 0.2);
+      --border: #262c3f;
+      --text-primary: #f3f4f6;
+      --text-secondary: #b6bfd3;
+      --text-muted: #7b849b;
+      --accent-soft: rgba(59, 130, 246, 0.2);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg-stage);
+      color: var(--text-primary);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      gap: 12px;
+      font-size: 13px;
+    }
+
+    /* Desktop Preview Controls */
+    .stage-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: center;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      padding: 7px 12px;
+      border-radius: 999px;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+    }
+    .stage-title { font-weight: 700; font-size: 12.5px; margin-right: 4px; color: var(--accent); }
+    .chip-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .chip-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+    /* Phone Shell */
+    .phone {
+      width: 390px;
+      height: 812px;
+      max-height: calc(100vh - 86px);
+      background: var(--bg-app);
+      border-radius: 42px;
+      border: 8px solid #1e2433;
+      box-shadow: 0 28px 70px rgba(15, 23, 42, 0.28);
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    @media (max-width: 440px) {
+      body { padding: 0; background: var(--bg-app); }
+      .stage-bar { display: none; }
+      .phone { width: 100vw; height: 100vh; max-height: none; border-radius: 0; border: none; box-shadow: none; }
+    }
+
+    /* Status Bar */
+    .status-bar {
+      height: 40px;
+      padding: 0 22px;
+      background: var(--bg-panel);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      flex-shrink: 0;
+      position: relative;
+    }
+    .dynamic-island {
+      width: 92px;
+      height: 22px;
+      background: #0f172a;
+      border-radius: 999px;
+      position: absolute;
+      left: 50%;
+      top: 9px;
+      transform: translateX(-50%);
+    }
+
+    /* Top App Bar */
+    .app-bar {
+      height: 50px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .app-bar-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+    .app-title { font-size: 16px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .icon-btn {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      border: none;
+      background: transparent;
+      color: var(--text-primary);
+      display: grid;
+      place-items: center;
+      font-size: 16px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .icon-btn:hover { background: var(--bg-subtle); }
+
+    /* Search Bar */
+    .search-wrap {
+      padding: 8px 12px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .search-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--bg-subtle);
+      border-radius: 10px;
+      padding: 7px 11px;
+    }
+    .search-box input {
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-size: 13px;
+      width: 100%;
+    }
+    .filter-row {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .filter-row::-webkit-scrollbar { display: none; }
+    .pill {
+      padding: 4px 11px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      white-space: nowrap;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+    .pill.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+      border-color: rgba(37, 99, 235, 0.28);
+    }
+
+    /* Alert Banner */
+    .alert-bar {
+      padding: 8px 12px;
+      background: var(--warning-soft);
+      color: var(--warning);
+      font-size: 11.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .mini-btn {
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-panel);
+      color: var(--text-primary);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    /* Main Scroll Area */
+    .content {
+      flex: 1;
+      overflow-y: auto;
+      background: var(--bg-panel);
+      position: relative;
+    }
+    .content::-webkit-scrollbar { width: 0; }
+
+    /* Mail Card */
+    .mail-row {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      gap: 10px;
+      cursor: pointer;
+      position: relative;
+    }
+    .mail-row:active { background: var(--bg-hover); }
+    .avatar {
+      width: 38px;
+      height: 38px;
+      border-radius: 12px;
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-weight: 700;
+      font-size: 14px;
+      flex-shrink: 0;
+      position: relative;
+    }
+    .unread-dot {
+      position: absolute;
+      top: -2px;
+      right: -2px;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent);
+      border: 2px solid var(--bg-panel);
+    }
+    .mail-main { flex: 1; min-width: 0; }
+    .mail-top { display: flex; justify-content: space-between; gap: 6px; margin-bottom: 2px; }
+    .mail-sender { font-size: 13.5px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mail-row.read .mail-sender { font-weight: 500; color: var(--text-secondary); }
+    .mail-time { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+    .mail-subj { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 2px; }
+    .mail-row.read .mail-subj { font-weight: 500; }
+    .mail-snip { font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 6px; }
+    .mail-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+    .otp-pill {
+      font-family: ui-monospace, monospace;
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 1px 7px;
+      border-radius: 5px;
+      background: var(--success-soft);
+      color: var(--success);
+    }
+
+    /* FAB */
+    .fab {
+      position: absolute;
+      right: 16px;
+      bottom: 72px;
+      width: 50px;
+      height: 50px;
+      border-radius: 16px;
+      border: none;
+      background: var(--accent);
+      color: #fff;
+      font-size: 20px;
+      box-shadow: 0 10px 24px rgba(37, 99, 235, 0.42);
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      z-index: 20;
+    }
+
+    /* Bottom Tab Bar */
+    .tab-bar {
+      height: 58px;
+      padding-bottom: 6px;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      flex-shrink: 0;
+    }
+    .tab-item {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      font-size: 10px;
+      cursor: pointer;
+      position: relative;
+    }
+    .tab-item.active { color: var(--accent); font-weight: 600; }
+    .tab-icon { font-size: 17px; line-height: 1; }
+    .tab-badge {
+      position: absolute;
+      top: 5px;
+      right: 18px;
+      min-width: 15px;
+      height: 15px;
+      border-radius: 999px;
+      background: var(--danger);
+      color: #fff;
+      font-size: 9.5px;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+      padding: 0 4px;
+    }
+
+    /* Detail View Overlay */
+    .page-overlay {
+      position: absolute;
+      inset: 40px 0 0 0;
+      background: var(--bg-panel);
+      z-index: 30;
+      display: none;
+      flex-direction: column;
+    }
+    .page-overlay.open { display: flex; }
+    .detail-scroll { flex: 1; overflow-y: auto; padding: 14px 16px 20px; }
+    .ai-box {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, rgba(37, 99, 235, 0.08), rgba(99, 102, 241, 0.1));
+      border: 1px solid rgba(99, 102, 241, 0.25);
+      margin-bottom: 12px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .thread-card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      margin-bottom: 10px;
+      background: var(--bg-panel);
+    }
+    .thread-card.collapsed { background: var(--bg-subtle); cursor: pointer; }
+    .reply-bar {
+      padding: 10px 12px 14px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-subtle);
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .reply-bar input {
+      flex: 1;
+      border: 1px solid var(--border);
+      background: var(--bg-panel);
+      color: var(--text-primary);
+      border-radius: 999px;
+      padding: 8px 13px;
+      font-size: 12.5px;
+      outline: none;
+    }
+
+    /* Account Drawer */
+    .drawer-backdrop {
+      position: absolute;
+      inset: 40px 0 0 0;
+      background: rgba(15, 23, 42, 0.45);
+      z-index: 40;
+      display: none;
+    }
+    .drawer-backdrop.open { display: flex; }
+    .drawer {
+      width: 288px;
+      height: 100%;
+      background: var(--bg-panel);
+      padding: 14px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      overflow-y: auto;
+      box-shadow: 8px 0 28px rgba(0, 0, 0, 0.22);
+    }
+    .group-label {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-muted);
+      padding: 4px 8px;
+    }
+    .acc-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      border-radius: 10px;
+      cursor: pointer;
+    }
+    .acc-item.active { background: var(--bg-active); color: var(--accent); font-weight: 600; }
+
+    /* Bottom Sheet */
+    .sheet-backdrop {
+      position: absolute;
+      inset: 40px 0 0 0;
+      background: rgba(15, 23, 42, 0.45);
+      z-index: 50;
+      display: none;
+      align-items: flex-end;
+    }
+    .sheet-backdrop.open { display: flex; }
+    .sheet {
+      width: 100%;
+      max-height: 92%;
+      background: var(--bg-panel);
+      border-radius: 20px 20px 0 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .sheet-head {
+      padding: 13px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 700;
+      font-size: 14px;
+    }
+    .sheet-body {
+      padding: 14px 16px 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .m-input, .m-select {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+      font-size: 13px;
+      outline: none;
+      font-family: inherit;
+    }
+    .preset-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
+    .preset-card {
+      padding: 8px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      color: var(--text-primary);
+    }
+    .preset-card.active { border-color: var(--accent); background: var(--accent-soft); }
+    .btn-full {
+      width: 100%;
+      padding: 10px;
+      border-radius: 10px;
+      border: none;
+      background: var(--accent);
+      color: #fff;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    /* Toast */
+    .m-toast {
+      position: absolute;
+      bottom: 70px;
+      left: 50%;
+      transform: translateX(-50%) translateY(10px);
+      background: #111827;
+      color: #fff;
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 12px;
+      white-space: nowrap;
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.2s;
+      z-index: 80;
+    }
+    .m-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    .home-bar {
+      height: 16px;
+      background: var(--bg-panel);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .home-pill { width: 118px; height: 4px; border-radius: 99px; background: var(--text-muted); opacity: 0.35; }
+  </style>
+</head>
+<body>
+  <div class="stage-bar">
+    <span class="stage-title">📱 MailHub Mobile 原型 (Tauri v2 Android / iOS)</span>
+    <button class="chip-btn" onclick="openDrawer()">📂 账号抽屉</button>
+    <button class="chip-btn" onclick="openDetail(2)">✉️ 邮件详情</button>
+    <button class="chip-btn" onclick="openSheet('composeSheet')">✏️ 写邮件</button>
+    <button class="chip-btn" onclick="openSheet('addSheet')">➕ 添加邮箱</button>
+    <button class="chip-btn" onclick="toggleTheme()" id="themeChip">🌙 深色</button>
+  </div>
+
+  <div class="phone">
+    <!-- Status Bar -->
+    <div class="status-bar">
+      <span>16:08</span>
+      <div class="dynamic-island"></div>
+      <span>5G 🔋 94%</span>
+    </div>
+
+    <!-- Main List View -->
+    <div class="app-bar">
+      <div class="app-bar-left">
+        <button class="icon-btn" onclick="openDrawer()" title="切换账号">☰</button>
+        <span class="app-title" id="topTitle">全部收件箱</span>
+      </div>
+      <div style="display:flex;gap:2px">
+        <button class="icon-btn" onclick="triggerSync()" title="同步">🔄</button>
+        <button class="icon-btn" onclick="openSheet('addSheet')" title="添加邮箱">➕</button>
+      </div>
+    </div>
+
+    <div class="search-wrap" id="searchSection">
+      <div class="search-box">
+        <span>🔍</span>
+        <input id="mSearch" placeholder="跨 7 个邮箱搜索邮件、验证码..." oninput="renderList()" />
+      </div>
+      <div class="filter-row">
+        <span class="pill active" onclick="setFilter('all', this)">全部</span>
+        <span class="pill" onclick="setFilter('unread', this)">未读</span>
+        <span class="pill" onclick="setFilter('otp', this)">验证码</span>
+        <span class="pill" onclick="setFilter('attachment', this)">含附件</span>
+      </div>
+    </div>
+
+    <div id="alertSlot"></div>
+
+    <!-- Scrollable Content (List or Settings) -->
+    <div class="content" id="mainContent"></div>
+
+    <!-- Compose FAB -->
+    <button class="fab" id="fabBtn" onclick="openSheet('composeSheet')" title="写邮件">✏️</button>
+
+    <!-- Bottom Tab Bar -->
+    <nav class="tab-bar">
+      <button class="tab-item active" data-tab="inbox" onclick="switchTab('inbox', this)">
+        <span class="tab-icon">📥</span>
+        <span>收件箱</span>
+        <span class="tab-badge" id="tabBadgeInbox">4</span>
+      </button>
+      <button class="tab-item" data-tab="starred" onclick="switchTab('starred', this)">
+        <span class="tab-icon">⭐</span>
+        <span>星标</span>
+      </button>
+      <button class="tab-item" data-tab="snoozed" onclick="switchTab('snoozed', this)">
+        <span class="tab-icon">⏰</span>
+        <span>稍后</span>
+      </button>
+      <button class="tab-item" data-tab="drafts" onclick="switchTab('drafts', this)">
+        <span class="tab-icon">📝</span>
+        <span>草稿</span>
+      </button>
+      <button class="tab-item" data-tab="settings" onclick="switchTab('settings', this)">
+        <span class="tab-icon">⚙️</span>
+        <span>设置</span>
+      </button>
+    </nav>
+
+    <div class="home-bar"><div class="home-pill"></div></div>
+
+    <!-- Detail Page Overlay -->
+    <div class="page-overlay" id="detailPage"></div>
+
+    <!-- Account Drawer -->
+    <div class="drawer-backdrop" id="drawerBackdrop" onclick="if(event.target.id==='drawerBackdrop')closeDrawer()">
+      <div class="drawer" id="drawerContent"></div>
+    </div>
+
+    <!-- Add Account Bottom Sheet -->
+    <div class="sheet-backdrop" id="addSheet" onclick="if(event.target.id==='addSheet')closeSheet('addSheet')">
+      <div class="sheet">
+        <div class="sheet-head">
+          <span>➕ 添加邮箱（智能识别）</span>
+          <button class="icon-btn" onclick="closeSheet('addSheet')">✕</button>
+        </div>
+        <div class="sheet-body">
+          <div class="preset-grid" id="mobilePresets"></div>
+          <input class="m-input" id="mAddEmail" value="demo@139.example" oninput="updateMobilePresetHint()" placeholder="输入邮箱地址..." />
+          <div id="mPresetHint" style="font-size:11.5px;background:var(--bg-subtle);padding:10px;border-radius:10px;color:var(--text-secondary);line-height:1.55"></div>
+          <input class="m-input" id="mAddPwd" type="password" value="DEMOAUTHCODE" placeholder="客户端授权码（非登录密码）" />
+          <button class="btn-full" id="mAddBtn" onclick="connectMobileAccount()">测试并接入邮箱</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Compose Bottom Sheet -->
+    <div class="sheet-backdrop" id="composeSheet" onclick="if(event.target.id==='composeSheet')closeSheet('composeSheet')">
+      <div class="sheet">
+        <div class="sheet-head">
+          <span>✏️ 写邮件</span>
+          <button class="icon-btn" onclick="closeSheet('composeSheet')">✕</button>
+        </div>
+        <div class="sheet-body">
+          <select class="m-select" id="mFromSelect"></select>
+          <input class="m-input" id="mToInput" placeholder="收件人：name@example.com" />
+          <input class="m-input" id="mSubjInput" placeholder="主题" />
+          <textarea class="m-input" id="mBodyInput" rows="6" placeholder="输入邮件正文..."></textarea>
+          <div style="display:flex;gap:8px">
+            <button class="mini-btn" style="flex:1;padding:9px" onclick="saveMobileDraft()">存草稿</button>
+            <button class="btn-full" style="flex:2" onclick="sendMobileMail()">🚀 发送</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="m-toast" id="mToast"></div>
+  </div>
+
+  <script>
+    const accounts = [
+      { id: 'qq', name: 'QQ 邮箱', email: 'sample@qq.example', color: '#1677ff', group: '国内常用', proto: 'IMAP + 授权码', status: 'ok' },
+      { id: '163', name: '网易 163', email: 'sample@163.example', color: '#d93025', group: '国内常用', proto: 'IMAP (RFC2971 ID)', status: 'ok' },
+      { id: '139', name: '139 邮箱', email: 'sample@139.example', color: '#0085d0', group: '国内常用', proto: 'IMAP + 授权码', status: 'ok' },
+      { id: 'aliyun', name: '阿里企业邮', email: 'sample2@aliyun.example', color: '#ff6a00', group: '工作企业邮', proto: 'IMAP + SSL', status: 'ok' },
+      { id: 'exmail', name: '腾讯企业邮', email: 'sample@partner.example', color: '#07c160', group: '工作企业邮', proto: 'IMAP + 专用密码', status: 'auth_error' },
+      { id: 'gmail', name: 'Gmail', email: 'sample@gmail.example', color: '#ea4335', group: '海外邮箱', proto: 'Deep Link OAuth2', status: 'ok' },
+      { id: 'outlook', name: 'Outlook', email: 'sample@outlook.example', color: '#0078d4', group: '海外邮箱', proto: 'Deep Link OAuth2', status: 'ok' }
+    ];
+
+    const emails = [
+      {
+        id: 1, accountId: '163', folder: 'inbox', sender: '阿里云安全中心', email: 'sample@notice.aliyun.example',
+        subject: '【阿里云】登录验证码：492815', snippet: '本次动态验证码为 492815，5 分钟内有效。',
+        time: '14:28', unread: true, starred: false, otp: '492815',
+        aiSummary: '阿里云登录验证码 492815（5 分钟有效），点击即可复制。',
+        messages: [{ sender: '阿里云安全中心', time: '今天 14:28', body: '您正在登录阿里云控制台，本次动态验证码为 492815，5 分钟内有效，请勿泄露。' }]
+      },
+      {
+        id: 2, accountId: 'aliyun', folder: 'inbox', sender: '林晓明（产品经理）', email: 'sample@aliyun.example',
+        subject: 'MailHub v0.1 移动端与桌面端 UI 评审', snippet: '附件是梳理的 UI 交互稿与国内 8 家邮箱测试清单。',
+        time: '13:52', unread: true, starred: true, otp: null,
+        aiSummary: '晓明已发送 v0.1 评审稿与国内主流邮箱清单，约明天下午 3 点确认。',
+        attachments: ['MailHub_UI_Spec_v0.1.pdf'],
+        messages: [
+          { sender: 'Alex（我）', time: '11:20', collapsed: true, body: '技术栈已定 Tauri v2 + Rust + React，桌面和手机共享一套 Rust 引擎。' },
+          { sender: '林晓明（产品经理）', time: '13:52', body: 'Hi Alex，\n\n附件是本周梳理的 UI 交互稿和国内 8 家主流邮箱清单（QQ/163/139/阿里/腾讯企业邮）。\n\n明天下午 3 点一起过一下细节！' }
+        ]
+      },
+      {
+        id: 8, accountId: '139', folder: 'inbox', sender: '中国移动 10086', email: 'sample2@139.example',
+        subject: '【中国移动】11 月电子话费账单已出炉', snippet: '上月消费合计 ¥128.00，剩余流量 14.2GB。',
+        time: '昨天', unread: true, starred: false, otp: null,
+        aiSummary: '中国移动 11 月话费 ¥128.00，剩余流量 14.2GB。',
+        attachments: ['CMCC_Bill_202611.pdf'],
+        messages: [{ sender: '中国移动 10086', time: '昨天 10:05', body: '您 2026 年 11 月消费合计 ¥128.00，套餐内流量剩余 14.2GB，当前余额 ¥216.50。' }]
+      },
+      {
+        id: 3, accountId: 'gmail', folder: 'inbox', sender: 'GitHub', email: 'notifications@github.example',
+        subject: '[tauri-apps/tauri] v2.10.0 Mobile & Desktop', snippet: 'Improved Android/iOS deep-link OAuth and WebView startup speed.',
+        time: '11:15', unread: true, starred: true, otp: null,
+        aiSummary: 'Tauri v2.10.0 优化了 Android/iOS Deep Link 与启动速度。',
+        messages: [{ sender: 'GitHub', time: '今天 11:15', body: 'New release v2.10.0 is available with Android & iOS mobile improvements.' }]
+      },
+      {
+        id: 4, accountId: 'qq', folder: 'inbox', sender: '京东电子发票', email: 'invoice@jd.example',
+        subject: '您的电子普通发票已开具', snippet: '金额 ¥1,299.00，点击查看 PDF 电子发票。',
+        time: '昨天', unread: false, starred: false, otp: null,
+        aiSummary: '京东电子发票已开具，金额 ¥1,299.00。',
+        attachments: ['JD_Invoice.pdf'],
+        messages: [{ sender: '京东电子发票', time: '昨天 19:04', body: '您申请的电子发票已开具，金额 ¥1,299.00。' }]
+      },
+      {
+        id: 6, accountId: 'aliyun', folder: 'drafts', sender: '草稿 · 给设计团队', email: 'sample4@aliyun.example',
+        subject: '移动端底部安全区适配草稿', snippet: '适配 iOS 底部 Home Indicator 与 Android 手势条...',
+        time: '昨天', unread: false, starred: false, otp: null,
+        aiSummary: '本地草稿。',
+        messages: [{ sender: 'Alex（我）', time: '昨天', body: '适配 iOS 底部 Home Indicator 与 Android 手势条。' }]
+      }
+    ];
+
+    const mPresets = [
+      { id: '139', name: '139 邮箱', color: '#0085d0', email: 'sample3@139.example', auth: 'pwd', hint: '✅ <b>139 邮箱</b>：imap.139.com:993 (SSL)，需网页端开启客户端授权码。' },
+      { id: '163', name: '网易 163/126', color: '#d93025', email: 'demo@163.example', auth: 'pwd', hint: '✅ <b>网易邮箱</b>：已自动启用 RFC 2971 IMAP ID 握手，需填写授权密码。' },
+      { id: 'qq', name: 'QQ / Foxmail', color: '#1677ff', email: 'sample2@qq.example', auth: 'pwd', hint: '✅ <b>QQ 邮箱</b>：imap.qq.com:993 (SSL)，需填写 16 位授权码。' },
+      { id: 'gmail', name: 'Gmail', color: '#ea4335', email: 'demo@gmail.example', auth: 'oauth', hint: '🔒 <b>Gmail</b>：通过系统浏览器 OAuth2 + Deep Link 安全跳回 App。' },
+      { id: 'outlook', name: 'Outlook', color: '#0078d4', email: 'demo@outlook.example', auth: 'oauth', hint: '🔒 <b>Outlook / 365</b>：通过系统浏览器 OAuth2 + Deep Link 授权。' },
+      { id: 'aliyun', name: '阿里/腾讯企业邮', color: '#ff6a00', email: 'ops@aliyun.example', auth: 'pwd', hint: '✅ <b>企业邮箱</b>：自动探测 MX 记录匹配阿里或腾讯企业邮。' }
+    ];
+
+    let state = { tab: 'inbox', accountId: 'all', filter: 'all', activePreset: '139', detailId: null };
+    const getAcc = (id) => accounts.find(a => a.id === id) || { name: '邮箱', color: '#2563eb', email: '' };
+
+    function renderAll() {
+      document.getElementById('tabBadgeInbox').textContent = emails.filter(e => e.folder === 'inbox' && e.unread).length;
+      const isSettings = state.tab === 'settings';
+      document.getElementById('searchSection').style.display = isSettings ? 'none' : 'flex';
+      document.getElementById('fabBtn').style.display = isSettings ? 'none' : 'grid';
+
+      const acc = getAcc(state.accountId);
+      const tabNames = { inbox: '收件箱', starred: '已加星标', snoozed: '稍后处理', drafts: '草稿箱', settings: '移动端设置' };
+      document.getElementById('topTitle').textContent = isSettings
+        ? '设置'
+        : (state.accountId === 'all' ? `全部${tabNames[state.tab]}` : `${acc.name} · ${tabNames[state.tab]}`);
+
+      const errAcc = accounts.find(a => a.status === 'auth_error' && (state.accountId === 'all' || state.accountId === a.id));
+      document.getElementById('alertSlot').innerHTML = (!isSettings && errAcc) ? `
+        <div class="alert-bar">
+          <span>⚠️ <b>${errAcc.name}</b> 专用密码已失效</span>
+          <button class="mini-btn" onclick="fixAuth('${errAcc.id}')">重连</button>
+        </div>` : '';
+
+      if (isSettings) renderSettings();
+      else renderList();
+    }
+
+    function renderList() {
+      const q = (document.getElementById('mSearch').value || '').trim().toLowerCase();
+      const list = emails.filter(e => {
+        if (state.tab === 'starred') { if (!e.starred) return false; }
+        else if (e.folder !== state.tab) return false;
+        if (state.accountId !== 'all' && e.accountId !== state.accountId) return false;
+        if (state.filter === 'unread' && !e.unread) return false;
+        if (state.filter === 'otp' && !e.otp) return false;
+        if (state.filter === 'attachment' && !(e.attachments && e.attachments.length)) return false;
+        if (q && !`${e.sender} ${e.subject} ${e.snippet} ${e.otp || ''}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const el = document.getElementById('mainContent');
+      if (!list.length) {
+        el.innerHTML = `<div style="padding:60px 20px;text-align:center;color:var(--text-muted)">暂无邮件</div>`;
+        return;
+      }
+      el.innerHTML = list.map(e => {
+        const a = getAcc(e.accountId);
+        return `
+          <div class="mail-row ${e.unread ? '' : 'read'}" onclick="openDetail(${e.id})">
+            <div class="avatar" style="background:${a.color}">
+              ${e.sender.slice(0, 1)}
+              ${e.unread ? '<span class="unread-dot"></span>' : ''}
+            </div>
+            <div class="mail-main">
+              <div class="mail-top">
+                <span class="mail-sender">${e.sender}</span>
+                <span class="mail-time">${e.time}</span>
+              </div>
+              <div class="mail-subj">${e.subject}</div>
+              <div class="mail-snip">${e.snippet}</div>
+              <div class="mail-foot">
+                <span class="tag"><span class="dot" style="background:${a.color}"></span>${a.name}</span>
+                <div style="display:flex;align-items:center;gap:6px">
+                  ${e.otp ? `<span class="otp-pill" onclick="event.stopPropagation();copyOtp('${e.otp}')">${e.otp}</span>` : ''}
+                  ${e.attachments?.length ? '<span style="font-size:12px">📎</span>' : ''}
+                  <span onclick="event.stopPropagation();toggleStar(${e.id})" style="opacity:${e.starred ? 1 : 0.35}">${e.starred ? '⭐' : '☆'}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderSettings() {
+      document.getElementById('mainContent').innerHTML = `
+        <div style="padding:14px 16px;display:flex;flex-direction:column;gap:12px">
+          <div class="thread-card">
+            <div style="font-weight:700;margin-bottom:6px">📱 移动端架构特性（Tauri v2）</div>
+            <div style="font-size:12px;color:var(--text-secondary);line-height:1.6">
+              • 共享桌面端 <b>Rust + rustls</b> 邮件核心引擎<br/>
+              • 凭据托管至 <b>Android Keystore / iOS Keychain</b><br/>
+              • OAuth2 走 <b>Deep Link</b> 安全跳回 App<br/>
+              • 后台策略：打开即同步 + 系统周期后台拉取（省电）
+            </div>
+          </div>
+          <div class="thread-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+              <b>外观主题</b>
+              <button class="mini-btn" onclick="toggleTheme()">切换亮/暗色</button>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <b>海外邮箱代理分流</b>
+              <span class="otp-pill">已开启</span>
+            </div>
+          </div>
+          <div class="thread-card">
+            <div style="font-weight:700;margin-bottom:8px">已接入账号 (${accounts.length})</div>
+            ${accounts.map(a => `
+              <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border);font-size:12px">
+                <span style="display:flex;align-items:center;gap:6px"><span class="dot" style="background:${a.color}"></span><b>${a.name}</b></span>
+                <span style="color:var(--text-muted)">${a.proto}</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function openDetail(id) {
+      state.detailId = id;
+      const e = emails.find(x => x.id === id);
+      if (!e) return;
+      e.unread = false;
+      const a = getAcc(e.accountId);
+      const page = document.getElementById('detailPage');
+      page.innerHTML = `
+        <div class="app-bar">
+          <div class="app-bar-left">
+            <button class="icon-btn" onclick="closeDetail()">←</button>
+            <span class="tag"><span class="dot" style="background:${a.color}"></span>${a.name}</span>
+          </div>
+          <div style="display:flex;gap:2px">
+            <button class="icon-btn" onclick="snoozeMail(${e.id})" title="稍后处理">⏰</button>
+            <button class="icon-btn" onclick="toggleStar(${e.id});openDetail(${e.id})" title="标星">${e.starred ? '⭐' : '☆'}</button>
+            <button class="icon-btn" onclick="deleteMail(${e.id})" title="删除">🗑️</button>
+          </div>
+        </div>
+        <div class="detail-scroll">
+          <div class="ai-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+              <b style="color:var(--accent)">✨ AI 摘要（BYOK）</b>
+              ${e.otp ? `<span class="otp-pill" onclick="copyOtp('${e.otp}')">复制 ${e.otp}</span>` : ''}
+            </div>
+            <div>${e.aiSummary}</div>
+          </div>
+          <h2 style="font-size:16.5px;margin-bottom:12px;line-height:1.4">${e.subject}</h2>
+          ${e.messages.map((m, idx) => `
+            <div class="thread-card ${m.collapsed ? 'collapsed' : ''}" onclick="toggleMsg(${e.id},${idx})">
+              <div style="display:flex;justify-content:space-between;margin-bottom:${m.collapsed ? 0 : 8}px">
+                <b style="font-size:13px">${m.sender}</b>
+                <span style="font-size:11px;color:var(--text-muted)">${m.time} ${m.collapsed ? '▾' : ''}</span>
+              </div>
+              ${m.collapsed ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${m.body}</div>` : `<div style="font-size:13px;line-height:1.7;white-space:pre-line">${m.body}</div>`}
+            </div>
+          `).join('')}
+          ${e.attachments?.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">${e.attachments.map(f => `<span class="tag" style="padding:5px 10px" onclick="showToast('已下载：${f}')">📄 ${f}</span>`).join('')}</div>` : ''}
+        </div>
+        <div class="reply-bar">
+          <input id="mQuickReply" placeholder="快速回复 ${e.sender}..." />
+          <button class="mini-btn" style="background:var(--accent);color:#fff;border:none;padding:8px 13px;border-radius:999px" onclick="sendMobileReply(${e.id})">发送</button>
+        </div>
+      `;
+      page.classList.add('open');
+      renderAll();
+    }
+    function closeDetail() { document.getElementById('detailPage').classList.remove('open'); }
+    function toggleMsg(id, idx) { const e = emails.find(x => x.id === id); if (e?.messages[idx]) { e.messages[idx].collapsed = !e.messages[idx].collapsed; openDetail(id); } }
+    function sendMobileReply(id) {
+      const inp = document.getElementById('mQuickReply');
+      const v = inp.value.trim();
+      if (!v) return showToast('请输入回复内容');
+      const e = emails.find(x => x.id === id);
+      e.messages.forEach(m => m.collapsed = true);
+      e.messages.push({ sender: 'Alex（我）', time: '刚刚', body: v });
+      e.time = '刚刚'; e.snippet = v;
+      openDetail(id);
+      showToast('回复已发送');
+    }
+    function snoozeMail(id) { const e = emails.find(x => x.id === id); if (e) e.folder = 'snoozed'; closeDetail(); renderAll(); showToast('已加入稍后处理'); }
+    function deleteMail(id) { const idx = emails.findIndex(x => x.id === id); if (idx >= 0) emails.splice(idx, 1); closeDetail(); renderAll(); showToast('已删除邮件'); }
+
+    function openDrawer() {
+      const groups = ['国内常用', '工作企业邮', '海外邮箱'];
+      document.getElementById('drawerContent').innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:2px 6px">
+          <b style="font-size:15px">MailHub · 全部账号</b>
+          <button class="icon-btn" onclick="closeDrawer()">✕</button>
+        </div>
+        <div class="acc-item ${state.accountId === 'all' ? 'active' : ''}" onclick="pickAcc('all')">
+          <span>📥 全部统一收件箱</span>
+          <span class="tag">${accounts.length}</span>
+        </div>
+        ${groups.map(g => {
+          const list = accounts.filter(a => a.group === g);
+          return `<div><div class="group-label">${g} (${list.length})</div>${list.map(a => `
+            <div class="acc-item ${state.accountId === a.id ? 'active' : ''}" onclick="pickAcc('${a.id}')">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                <span class="dot" style="background:${a.color}"></span>
+                <div style="min-width:0">
+                  <div style="font-size:13px">${a.name}</div>
+                  <div style="font-size:10.5px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis">${a.email}</div>
+                </div>
+              </div>
+              ${a.status === 'auth_error' ? '<span>⚠️</span>' : ''}
+            </div>
+          `).join('')}</div>`;
+        }).join('')}
+        <button class="btn-full" style="margin-top:auto" onclick="closeDrawer();openSheet('addSheet')">+ 接入新邮箱</button>
+      `;
+      document.getElementById('drawerBackdrop').classList.add('open');
+    }
+    function closeDrawer() { document.getElementById('drawerBackdrop').classList.remove('open'); }
+    function pickAcc(id) { state.accountId = id; closeDrawer(); renderAll(); }
+
+    function switchTab(tab, el) {
+      state.tab = tab;
+      document.querySelectorAll('.tab-item').forEach(b => b.classList.remove('active'));
+      el.classList.add('active');
+      renderAll();
+    }
+    function setFilter(f, el) {
+      state.filter = f;
+      document.querySelectorAll('.pill').forEach(p => p.classList.remove('active'));
+      el.classList.add('active');
+      renderList();
+    }
+    function toggleStar(id) { const e = emails.find(x => x.id === id); if (e) e.starred = !e.starred; renderList(); }
+    function copyOtp(c) { navigator.clipboard?.writeText(c); showToast(`已复制验证码：${c}`); }
+    function fixAuth(id) { const a = accounts.find(x => x.id === id); if (a) a.status = 'ok'; renderAll(); showToast(`${a.name} 已重新授权`); }
+    function triggerSync() { showToast('已同步 7 个邮箱最新邮件'); }
+
+    function openSheet(id) {
+      if (id === 'composeSheet') {
+        document.getElementById('mFromSelect').innerHTML = accounts.map(a => `<option value="${a.id}">${a.name} — ${a.email}</option>`).join('');
+      }
+      if (id === 'addSheet') {
+        document.getElementById('mobilePresets').innerHTML = mPresets.map(p => `
+          <div class="preset-card ${state.activePreset === p.id ? 'active' : ''}" onclick="pickMobilePreset('${p.id}')">
+            <span class="dot" style="background:${p.color}"></span><span>${p.name}</span>
+          </div>
+        `).join('');
+        updateMobilePresetHint();
+      }
+      document.getElementById(id).classList.add('open');
+    }
+    function closeSheet(id) { document.getElementById(id).classList.remove('open'); }
+    function pickMobilePreset(id) {
+      state.activePreset = id;
+      const p = mPresets.find(x => x.id === id);
+      document.getElementById('mAddEmail').value = p.email;
+      openSheet('addSheet');
+    }
+    function updateMobilePresetHint() {
+      const v = (document.getElementById('mAddEmail').value || '').toLowerCase();
+      let key = state.activePreset;
+      if (v.includes('@139.')) key = '139';
+      else if (v.includes('@163.') || v.includes('@126.')) key = '163';
+      else if (v.includes('@qq.')) key = 'qq';
+      else if (v.includes('@gmail.')) key = 'gmail';
+      else if (v.includes('@outlook.')) key = 'outlook';
+      const p = mPresets.find(x => x.id === key) || mPresets[0];
+      document.getElementById('mPresetHint').innerHTML = p.hint;
+      document.getElementById('mAddPwd').style.display = p.auth === 'oauth' ? 'none' : 'block';
+      document.getElementById('mAddBtn').textContent = p.auth === 'oauth' ? '拉起浏览器 OAuth2 授权' : '测试并接入邮箱';
+    }
+    function connectMobileAccount() {
+      const email = document.getElementById('mAddEmail').value.trim();
+      const p = mPresets.find(x => x.id === state.activePreset) || mPresets[0];
+      accounts.push({ id: 'm_' + Date.now(), name: p.name, email, color: p.color, group: '国内常用', proto: p.auth === 'oauth' ? 'Deep Link OAuth2' : 'IMAP + 授权码', status: 'ok' });
+      closeSheet('addSheet'); renderAll();
+      showToast(`已接入 ${email}`);
+    }
+    function saveMobileDraft() {
+      const subj = document.getElementById('mSubjInput').value || '（移动端草稿）';
+      const body = document.getElementById('mBodyInput').value || '';
+      emails.unshift({ id: Date.now(), accountId: document.getElementById('mFromSelect').value, folder: 'drafts', sender: '草稿', email: '', subject: subj, snippet: body, time: '刚刚', unread: false, starred: false, otp: null, aiSummary: '草稿', messages: [{ sender: '我', time: '刚刚', body }] });
+      closeSheet('composeSheet'); renderAll(); showToast('已保存到草稿箱');
+    }
+    function sendMobileMail() {
+      if (!document.getElementById('mToInput').value.trim()) return showToast('请填写收件人');
+      closeSheet('composeSheet'); showToast('邮件已发送');
+    }
+
+    function toggleTheme() {
+      const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+      document.documentElement.setAttribute('data-theme', dark ? 'light' : 'dark');
+      document.getElementById('themeChip').textContent = dark ? '🌙 深色' : '☀️ 浅色';
+    }
+    function showToast(msg) {
+      const t = document.getElementById('mToast');
+      t.textContent = msg; t.classList.add('show');
+      clearTimeout(window._mt); window._mt = setTimeout(() => t.classList.remove('show'), 2100);
+    }
+
+    renderAll();
+  </script>
+</body>
+</html>
