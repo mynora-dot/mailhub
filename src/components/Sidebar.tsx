@@ -31,6 +31,7 @@ const GROUPS: AccountGroup[] = ["国内常用", "工作企业邮", "海外邮箱
 export function Sidebar() {
   const accounts = useMailStore((s) => s.accounts);
   const emails = useMailStore((s) => s.emails);
+  const sidebarCounts = useMailStore((s) => s.sidebarCounts);
   const folder = useMailStore((s) => s.folder);
   const accountId = useMailStore((s) => s.accountId);
   const collapsedGroups = useMailStore((s) => s.collapsedGroups);
@@ -41,6 +42,11 @@ export function Sidebar() {
   const setModal = useMailStore((s) => s.setModal);
 
   const getFolderCount = (id: FolderId) => {
+    if (sidebarCounts) {
+      const f = sidebarCounts.folders[id];
+      if (!f) return 0;
+      return id === "inbox" ? f.unread : f.total;
+    }
     if (id === "inbox") return emails.filter((e) => e.folder === "inbox" && e.unread).length;
     if (id === "starred") return emails.filter((e) => e.starred && e.folder !== "trash").length;
     if (id === "snoozed") return emails.filter((e) => e.folder === "snoozed").length;
@@ -128,9 +134,11 @@ export function Sidebar() {
               {!isCollapsed && (
                 <div className="flex flex-col gap-0.5">
                   {groupAccounts.map((acc) => {
-                    const unread = emails.filter(
-                      (e) => e.accountId === acc.id && e.folder === "inbox" && e.unread,
-                    ).length;
+                    const unread = sidebarCounts
+                      ? (sidebarCounts.accountUnread[acc.id] ?? 0)
+                      : emails.filter(
+                          (e) => e.accountId === acc.id && e.folder === "inbox" && e.unread,
+                        ).length;
                     const active = accountId === acc.id;
                     return (
                       <button

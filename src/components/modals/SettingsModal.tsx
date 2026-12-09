@@ -33,6 +33,8 @@ export function SettingsModal() {
   const toggleLayout = useMailStore((s) => s.toggleLayout);
   const proxyUrl = useMailStore((s) => s.proxyUrl);
   const setProxyUrl = useMailStore((s) => s.setProxyUrl);
+  const appPrefs = useMailStore((s) => s.appPrefs);
+  const setAppPreferences = useMailStore((s) => s.setAppPreferences);
   const aiProvider = useMailStore((s) => s.aiProvider);
   const setAiProvider = useMailStore((s) => s.setAiProvider);
   const showToast = useMailStore((s) => s.showToast);
@@ -204,7 +206,7 @@ export function SettingsModal() {
                   </button>
                 </div>
 
-                <div className="flex items-center justify-between py-3">
+                <div className="flex items-center justify-between border-b border-[var(--border)] py-3">
                   <div>
                     <div className="font-semibold">阅读窗格位置</div>
                     <div className="text-[11.5px] text-[var(--text-muted)]">
@@ -218,6 +220,44 @@ export function SettingsModal() {
                   >
                     {layout === "right" ? "切为上下分栏" : "切为左右三栏"}
                   </button>
+                </div>
+
+                <div className="flex items-center justify-between border-b border-[var(--border)] py-3">
+                  <div>
+                    <div className="font-semibold">关闭窗口最小化到托盘</div>
+                    <div className="text-[11.5px] text-[var(--text-muted)]">
+                      关闭主窗口时保持后台同步，点击托盘图标恢复
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={appPrefs.closeToTray}
+                    onChange={(e) => {
+                      void setAppPreferences({ closeToTray: e.target.checked }).catch((err) =>
+                        showToast(ipcError(err)),
+                      );
+                    }}
+                    className="h-4 w-4 cursor-pointer accent-[var(--accent)]"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between py-3">
+                  <div>
+                    <div className="font-semibold">开启新邮件系统通知</div>
+                    <div className="text-[11.5px] text-[var(--text-muted)]">
+                      收到新邮件时发送桌面通知（短时间多封自动合并）
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={appPrefs.notificationsEnabled}
+                    onChange={(e) => {
+                      void setAppPreferences({ notificationsEnabled: e.target.checked }).catch(
+                        (err) => showToast(ipcError(err)),
+                      );
+                    }}
+                    className="h-4 w-4 cursor-pointer accent-[var(--accent)]"
+                  />
                 </div>
               </>
             )}

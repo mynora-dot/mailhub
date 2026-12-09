@@ -3,11 +3,13 @@
 import { create } from "zustand";
 import { INITIAL_ACCOUNTS, INITIAL_EMAILS } from "@/data/mockData";
 import {
-  addDesktopAccount, AI_PRESETS, ipcError, isTauriRuntime, listenMailEvents, tauriInvoke,
+  addDesktopAccount, AI_PRESETS, getAppPreferences, getSidebarCounts, ipcError,
+  isTauriRuntime, listenMailEvents, listMessagesPaged, saveAppPreferences,
+  searchEmailsPaged, tauriInvoke,
 } from "@/services/ipc";
 import type {
-  AccountChanges, AttachmentMeta, ConnectedAccount, MessageSummary, MessageThread,
-  OutgoingAttachment, OutgoingMail, SyncResult,
+  AccountChanges, AppPreferences, AttachmentMeta, ConnectedAccount, InlineAttachment,
+  MessageSummary, MessageThread, OutgoingAttachment, OutgoingMail, SidebarCounts, SyncResult,
 } from "@/services/ipc";
 import type {
   AccountGroup,
@@ -27,7 +29,9 @@ type ReaderThread = Omit<MailThread, "messages" | "attachments"> & {
 };
 
 type ComposeInit = ComposeDraftInit & Pick<OutgoingMail, "cc" | "bcc" | "replyToId" | "inReplyTo" | "references"> & {
+  htmlBody?: string | null;
   files?: OutgoingAttachment[];
+  inlineAttachments?: InlineAttachment[];
 };
 
 interface ComposePayload {
@@ -37,8 +41,10 @@ interface ComposePayload {
   bcc?: string;
   subject: string;
   body: string;
+  htmlBody?: string | null;
   attachments: MailAttachment[];
   files?: OutgoingAttachment[];
+  inlineAttachments?: InlineAttachment[];
   editingDraftId?: number | null;
 }
 
@@ -62,6 +68,11 @@ interface MailState {
   layout: "right" | "bottom";
   proxyUrl: string;
   aiProvider: string;
+  appPrefs: AppPreferences;
+  sidebarCounts: SidebarCounts | null;
+  totalCount: number;
+  hasMore: boolean;
+  loadingMore: boolean;
   toast: string | null;
 
   // Modals
@@ -117,6 +128,8 @@ interface MailState {
   toggleDensity: () => void;
   toggleLayout: () => void;
   setProxyUrl: (url: string) => Promise<void>;
+  setAppPreferences: (patch: Partial<AppPreferences>) => Promise<void>;
+  loadMore: () => Promise<void>;
   setAiProvider: (provider: string) => void;
   setModal: (
     modal: "addAccount" | "cmdPalette" | "settings" | "shortcuts",
@@ -149,6 +162,11 @@ export const useMailStore = create<MailState>((set, get) => ({
   layout: "right",
   proxyUrl: "http://127.0.0.1:7890",
   aiProvider: AI_PRESETS.deepseek.label,
+  appPrefs: { closeToTray: false, notificationsEnabled: true },
+  sidebarCounts: null,
+  totalCount: desktop ? 0 : INITIAL_EMAILS.length,
+  hasMore: false,
+  loadingMore: false,
   toast: null,
 
   addAccountOpen: false,
@@ -474,6 +492,9 @@ export const useMailStore = create<MailState>((set, get) => ({
   toggleLayout: () =>
     set((s) => ({ layout: s.layout === "right" ? "bottom" : "right" })),
   setProxyUrl: async (proxyUrl) => set({ proxyUrl }),
+  setAppPreferences: async (patch) =>
+    set((s) => ({ appPrefs: { ...s.appPrefs, ...patch } })),
+  loadMore: async () => {},
   setAiProvider: (aiProvider) => set({ aiProvider }),
 
   setModal: (modal, open) => {
@@ -572,40 +593,75 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
     listTimer = window.setTimeout(() => { void refresh().catch(errorToast); }, delay);
   }
 
+  const PAGE_SIZE = 100;
+  let loadedOffset = 0;
+
   async function refresh() {
     const version = ++listVersion;
     const state = get();
     const query = state.searchQuery.trim();
     const accountId = state.accountId === "all" ? null : state.accountId;
     const { folder } = state;
-    const args = { accountId, folder, limit: 500 };
-    let rows: MessageSummary[];
-    if (query) {
-      rows = await tauriInvoke<MessageSummary[]>("search_emails", { ...args, query });
-    } else {
-      const [recent, active] = await Promise.all([
-        tauriInvoke<MessageSummary[]>("list_messages", { limit: 550 }),
-        tauriInvoke<MessageSummary[]>("list_messages", args),
-      ]);
-      rows = Array.from(new Map([...recent, ...active].map((row) => [row.id, row])).values())
-        .sort((a, b) => b.date - a.date || b.id - a.id);
-    }
+    const [paged, counts] = await Promise.all([
+      query
+        ? searchEmailsPaged({ query, accountId, folder, limit: PAGE_SIZE, offset: 0 })
+        : listMessagesPaged({ accountId, folder, limit: PAGE_SIZE, offset: 0 }),
+      getSidebarCounts().catch(() => null),
+    ]);
+    const rows = paged.items;
     const current = get();
     if (disposed || version !== listVersion || current.accountId !== state.accountId ||
         current.folder !== folder || current.searchQuery !== state.searchQuery) return;
+    loadedOffset = rows.length;
     const previous = new Map(current.emails.map((mail) => [mail.id, mail]));
     const emails = rows.map((row) => displayMail(row, cache.get(row.id), query, previous.get(row.id)));
-    // A search or page refresh can hide the still-open message from the result list.
+    const nextPatch: Partial<MailState> = {
+      emails,
+      totalCount: paged.total,
+      hasMore: paged.hasMore,
+      loadingMore: false,
+      ...(counts ? { sidebarCounts: counts } : {}),
+    };
     if (!query && current.selectedId && !rows.some((row) => row.id === current.selectedId)) {
-      set({ emails, selectedId: null });
-    } else {
-      set({ emails });
+      nextPatch.selectedId = null;
     }
+    set(nextPatch);
     const deadlines = rows.map((row) => row.snoozedUntil).filter((until): until is number =>
       until !== null && until * 1000 > Date.now());
     window.clearTimeout(snoozeTimer);
     if (deadlines.length) {
       snoozeTimer = window.setTimeout(() => scheduleRefresh(0), Math.min(2_147_000_000, Math.min(...deadlines) * 1000 - Date.now() + 100));
+    }
+  }
+
+  async function loadMoreMessages() {
+    const state = get();
+    if (!state.hasMore || state.loadingMore) return;
+    const version = listVersion;
+    const query = state.searchQuery.trim();
+    const accountId = state.accountId === "all" ? null : state.accountId;
+    const { folder } = state;
+    set({ loadingMore: true });
+    try {
+      const paged = query
+        ? await searchEmailsPaged({ query, accountId, folder, limit: PAGE_SIZE, offset: loadedOffset })
+        : await listMessagesPaged({ accountId, folder, limit: PAGE_SIZE, offset: loadedOffset });
+      const current = get();
+      if (disposed || version !== listVersion) return;
+      loadedOffset += paged.items.length;
+      const existingIds = new Set(current.emails.map((m) => m.id));
+      const appended = paged.items
+        .filter((row) => !existingIds.has(row.id))
+        .map((row) => displayMail(row, cache.get(row.id), query));
+      set({
+        emails: [...current.emails, ...appended],
+        totalCount: paged.total,
+        hasMore: paged.hasMore,
+        loadingMore: false,
+      });
+    } catch (error) {
+      if (version === listVersion) set({ loadingMore: false });
+      errorToast(error);
     }
   }
 
@@ -644,7 +700,9 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
     const init = get().composeInit;
     const req: OutgoingMail = {
       accountId: payload.fromId, to: payload.to, subject: payload.subject, body: payload.body,
+      htmlBody: payload.htmlBody ?? undefined,
       cc: payload.cc, bcc: payload.bcc, attachments: payload.files,
+      inlineAttachments: payload.inlineAttachments,
       draftId: payload.editingDraftId, replyToId: init?.replyToId,
       inReplyTo: init?.inReplyTo, references: init?.references,
     };
@@ -674,6 +732,9 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
         set({ proxyUrl });
       }
     }).catch(errorToast);
+    void getAppPreferences().then((appPrefs) => {
+      if (!disposed) set({ appPrefs });
+    }).catch(() => {});
     void listenMailEvents((status) => {
       if (status.phase === "syncing" || status.phase === "retrying") {
         activeSync.add(status.accountId);
@@ -891,7 +952,9 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
           if (version !== composeVersion) return;
           set({ composeOpen: true, composeInit: { ...init, fromId: saved.accountId,
             to: saved.to, cc: saved.cc, bcc: saved.bcc, subject: saved.subject, body: saved.body,
-            files: saved.attachments, replyToId: saved.replyToId, inReplyTo: saved.inReplyTo,
+            htmlBody: saved.htmlBody ?? saved.html ?? null,
+            files: saved.attachments, inlineAttachments: saved.inlineAttachments ?? [],
+            replyToId: saved.replyToId, inReplyTo: saved.inReplyTo,
             references: saved.references } });
         }).catch(errorToast);
         return;
@@ -917,5 +980,10 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
       proxyWrite = write.catch(() => {});
       return write;
     },
+    setAppPreferences: async (patch) => {
+      const saved = await saveAppPreferences(patch);
+      set({ appPrefs: saved });
+    },
+    loadMore: loadMoreMessages,
   };
 }

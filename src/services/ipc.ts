@@ -141,6 +141,10 @@ export interface OutgoingAttachment {
   bytesBase64: string;
 }
 
+export interface InlineAttachment extends OutgoingAttachment {
+  cid: string;
+}
+
 export interface OutgoingMail {
   accountId: string;
   to: string;
@@ -148,12 +152,55 @@ export interface OutgoingMail {
   bcc?: string;
   subject: string;
   body: string;
+  html?: string | null;
+  htmlBody?: string | null;
   attachments?: OutgoingAttachment[];
+  inlineAttachments?: InlineAttachment[];
   draftId?: number | null;
   replyToId?: number | null;
   inReplyTo?: string | null;
   references?: string[];
 }
+
+export interface AppPreferences {
+  closeToTray: boolean;
+  notificationsEnabled: boolean;
+}
+
+export interface PagedMessages {
+  items: MessageSummary[];
+  total: number;
+  hasMore: boolean;
+}
+
+export interface FolderCount {
+  total: number;
+  unread: number;
+}
+
+export interface SidebarCounts {
+  folders: Record<string, FolderCount>;
+  accountUnread: Record<string, number>;
+  unreadTotal: number;
+}
+
+export const getAppPreferences = () => tauriInvoke<AppPreferences>("get_app_preferences");
+export const saveAppPreferences = (req: Partial<AppPreferences>) =>
+  tauriInvoke<AppPreferences>("save_app_preferences", { req });
+export const getSidebarCounts = () => tauriInvoke<SidebarCounts>("get_sidebar_counts");
+export const listMessagesPaged = (args: {
+  accountId?: string | null;
+  folder?: string | null;
+  limit?: number;
+  offset?: number;
+}) => tauriInvoke<PagedMessages>("list_messages_paged", args);
+export const searchEmailsPaged = (args: {
+  query: string;
+  accountId?: string | null;
+  folder?: string | null;
+  limit?: number;
+  offset?: number;
+}) => tauriInvoke<PagedMessages>("search_emails_paged", args);
 
 export interface SyncStatus {
   accountId: string;

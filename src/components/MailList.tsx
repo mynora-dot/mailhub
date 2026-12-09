@@ -65,6 +65,10 @@ export function MailList() {
   const toggleDensity = useMailStore((s) => s.toggleDensity);
   const fixAccountAuth = useMailStore((s) => s.fixAccountAuth);
   const showToast = useMailStore((s) => s.showToast);
+  const totalCount = useMailStore((s) => s.totalCount);
+  const hasMore = useMailStore((s) => s.hasMore);
+  const loadingMore = useMailStore((s) => s.loadingMore);
+  const loadMore = useMailStore((s) => s.loadMore);
 
   const visibleEmails = useFilteredEmails();
   const currentAccount = accounts.find((a) => a.id === accountId);
@@ -102,7 +106,9 @@ export function MailList() {
           <h2 className="truncate text-[14.5px] font-bold">{title}</h2>
           <div className="flex items-center gap-1.5">
             <span className="text-[11.5px] text-[var(--text-muted)]">
-              {visibleEmails.length} 封
+              {filter === "all" && totalCount > visibleEmails.length
+                ? `${visibleEmails.length} / ${totalCount} 封`
+                : `${visibleEmails.length} 封`}
             </span>
             <button
               type="button"
@@ -177,7 +183,15 @@ export function MailList() {
         </div>
       )}
 
-      <div className="flex-1 overflow-y-auto">
+      <div
+        className="flex-1 overflow-y-auto"
+        onScroll={(ev) => {
+          const el = ev.currentTarget;
+          if (hasMore && !loadingMore && el.scrollTop + el.clientHeight >= el.scrollHeight - 160) {
+            void loadMore();
+          }
+        }}
+      >
         {visibleEmails.length === 0 ? (
           <div className="px-5 py-14 text-center text-[var(--text-muted)]">
             当前筛选条件下暂无邮件
@@ -299,6 +313,18 @@ export function MailList() {
               </div>
             );
           })
+        )}
+        {hasMore && (
+          <div className="flex justify-center py-3">
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={() => void loadMore()}
+              className="cursor-pointer rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-3.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-60"
+            >
+              {loadingMore ? "正在加载更多邮件..." : "加载更多邮件"}
+            </button>
+          </div>
         )}
       </div>
     </section>
