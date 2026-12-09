@@ -70,7 +70,7 @@ Microsoft 接入使用 `MAILHUB_MICROSOFT_CLIENT_ID`。在 Entra 应用注册中
 
 应用数据目录中的 `mailhub.sqlite3` 使用 bundled SQLite 与 FTS5。密码、授权码、刷新令牌和 AI Key 由系统凭据库保管，短时访问令牌留在内存。同步先缓存邮件头，分批补齐小邮件正文，其余在打开邮件时读取。搜索覆盖本地已有的标题、地址、正文、验证码和附件名称。附件的内容按需下载并缓存。
 
-桌面阅读器在无脚本权限的沙箱中显示 Rust 消毒后的 HTML。「加载远程图片」只对当前邮件生效。浏览器预览使用演示邮件和 AI 回退。移动端编译分支保留显式 HTTP 和 SOCKS5 代理，系统代理探测、凭据持久化和桌面 OAuth 回调需后续接入移动平台能力。
+桌面阅读器在无脚本权限的沙箱中显示 Rust 消毒后的 HTML。「加载远程图片」只对当前邮件生效。浏览器预览使用演示邮件和 AI 回退。移动端编译分支保留显式 HTTP 和 SOCKS5 代理。[移动端构建指南](./05-mobile-build-guide.md) 说明了第三轮的深链和凭据适配。
 
 ```powershell
 cargo check --manifest-path src-tauri/Cargo.toml

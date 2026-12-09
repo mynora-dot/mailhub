@@ -35,6 +35,16 @@ client_secret*.json
 *.eml
 *.mbox
 
+# Mobile signing keys and platform credentials
+*.keystore
+*.jks
+*.p8
+*.p7b
+*.mobileprovision
+google-services.json
+GoogleService-Info.plist
+signing/
+
 # IDE & OS
 .vscode/
 .idea/

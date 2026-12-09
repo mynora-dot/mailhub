@@ -277,10 +277,40 @@ pub async fn select(session: &mut Session, path: &str, read_only: bool) -> Resul
     } else {
         command("SELECT", session.select(path)).await?
     };
+    uid_validity(&mailbox)
+}
+
+fn uid_validity(mailbox: &async_imap::types::Mailbox) -> Result<u32> {
     mailbox
         .uid_validity
         .filter(|value| *value != 0)
         .ok_or_else(|| Error::invalid("服务器未返回有效 UIDVALIDITY"))
+}
+
+#[cfg(mobile)]
+pub async fn mobile_inbox(session: &mut Session, path: &str) -> Result<(u32, u32)> {
+    let mailbox = command("EXAMINE", session.examine(path)).await?;
+    let validity = uid_validity(&mailbox)?;
+    let highest = match mailbox.uid_next {
+        Some(next @ 1..) => next - 1,
+        _ if mailbox.exists == 0 => 0,
+        _ => {
+            // Servers without UIDNEXT can report the last sequence number's UID instead.
+            command("查询收件箱最新 UID", async {
+                let mut stream = session.fetch("*", "(UID)").await?;
+                let mut uid = None;
+                while let Some(fetch) = stream.try_next().await? {
+                    if fetch.message == mailbox.exists {
+                        uid = fetch.uid;
+                    }
+                }
+                Ok(uid)
+            })
+            .await?
+            .ok_or_else(|| Error::invalid("服务器未返回收件箱最新 UID"))?
+        }
+    };
+    Ok((validity, highest))
 }
 
 async fn select_current(session: &mut Session, folder: &Folder, readonly: bool) -> Result<()> {
@@ -302,16 +332,39 @@ fn uid_set(uids: &[u32]) -> String {
 }
 
 pub async fn fetch_headers(session: &mut Session, uids: &[u32]) -> Result<Vec<db::RemoteHeader>> {
+    fetch_header_fields(
+        session,
+        uids,
+        "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])",
+    )
+    .await
+}
+
+#[cfg(mobile)]
+pub async fn fetch_mobile_headers(
+    session: &mut Session,
+    uids: &[u32],
+) -> Result<Vec<db::RemoteHeader>> {
+    fetch_header_fields(
+        session,
+        uids,
+        "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER]<0.65536>)",
+    )
+    .await
+}
+
+async fn fetch_header_fields(
+    session: &mut Session,
+    uids: &[u32],
+    fields: &str,
+) -> Result<Vec<db::RemoteHeader>> {
     if uids.is_empty() {
         return Ok(Vec::new());
     }
     let allowed: HashSet<_> = uids.iter().copied().collect();
     let fetches: Vec<Fetch> = command("拉取邮件头", async {
         session
-            .uid_fetch(
-                uid_set(uids),
-                "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])",
-            )
+            .uid_fetch(uid_set(uids), fields)
             .await?
             .try_collect()
             .await
@@ -464,6 +517,7 @@ pub async fn move_message(
     Ok(())
 }
 
+#[cfg(desktop)]
 pub async fn idle(mut session: Session) -> Result<()> {
     if !command("CAPABILITY", session.capabilities())
         .await?

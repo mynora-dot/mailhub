@@ -19,3 +19,4 @@
 - [02-全球及中国大陆邮箱适配方案](./02-providers-adaptation.md) — 各大邮箱协议矩阵、中国大陆邮箱常见“非标坑”（如 163 强制 `IMAP ID`、GBK 编码、授权码引导、Coremail 文件夹限制）及自动发现配置设计。
 - [03-开发路线图](./03-roadmap.md) — 从底座搭建、国内/全球邮箱联调、UI 定制到进阶功能的分阶段实施计划。
 - [04-UI 原型与交互说明](./04-ui-prototype.md) — 桌面端与移动端布局线框、核心交互说明，以及可直接浏览器打开的高保真交互原型：[桌面端 prototype.html](./prototype.html) / [移动端 prototype-mobile.html](./prototype-mobile.html)。
+- [05-移动端构建与第三轮联调](./05-mobile-build-guide.md) — Android / iOS 初始化、OAuth 深链、移动增量同步及第三轮 IPC 合约。

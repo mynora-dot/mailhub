@@ -6,7 +6,7 @@ use crate::{
     imap,
     model::*,
     oauth, proxy, smtp,
-    store::{self, Secret, Slot},
+    store::{Secret, Slot},
     sync,
 };
 use std::{
@@ -219,7 +219,7 @@ pub async fn add_account(core: AppCore<'_>, req: NewAccount) -> Ipc<Account> {
                 } else {
                     Slot::RefreshToken
                 };
-                store::remove(&account.id, obsolete).await?;
+                core.vault.remove(&account.id, obsolete).await?;
             }
         }
         Ok(account)
@@ -317,17 +317,19 @@ pub fn list_accounts(core: AppCore<'_>) -> Ipc<Vec<Account>> {
 }
 
 #[tauri::command]
-pub async fn remove_account(core: AppCore<'_>, account_id: String) -> Ipc<()> {
-    ipc(async {
+pub async fn remove_account(app: AppHandle, core: AppCore<'_>, account_id: String) -> Ipc<()> {
+    let result = ipc(async {
         let _identity = core.identity_lock.lock().await;
         let gate = core.gate(&core.db.account(&account_id)?.email)?;
         let _guard = gate.lock().await;
-        store::remove(&account_id, Slot::Password).await?;
-        store::remove(&account_id, Slot::RefreshToken).await?;
+        core.vault.remove(&account_id, Slot::Password).await?;
+        core.vault.remove(&account_id, Slot::RefreshToken).await?;
         core.forget_access(&account_id)?;
         core.db.remove_account(&account_id)
     }
-    .await)
+    .await);
+    sync::refresh_unread(&app);
+    result
 }
 
 #[tauri::command]
@@ -389,13 +391,59 @@ pub fn search_emails(
     account_id: Option<String>,
     folder: Option<String>,
     limit: Option<u32>,
+    offset: Option<u32>,
 ) -> Ipc<Vec<MessageSummary>> {
     ipc(core.db.search(
         &query,
         account_id.as_deref(),
         folder.as_deref(),
         limit.unwrap_or(250),
+        offset.unwrap_or(0),
     ))
+}
+
+#[tauri::command]
+pub fn list_messages_paged(
+    core: AppCore<'_>,
+    account_id: Option<String>,
+    folder: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Ipc<PagedMessages> {
+    search_emails_paged(core, String::new(), account_id, folder, limit, offset)
+}
+
+#[tauri::command]
+pub fn search_emails_paged(
+    core: AppCore<'_>,
+    query: String,
+    account_id: Option<String>,
+    folder: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Ipc<PagedMessages> {
+    ipc(core.db.message_page(
+        account_id.as_deref(),
+        folder.as_deref(),
+        &query,
+        limit.unwrap_or(250),
+        offset.unwrap_or(0),
+    ))
+}
+
+#[tauri::command]
+pub fn get_sidebar_counts(core: AppCore<'_>) -> Ipc<SidebarCounts> {
+    ipc(core.db.sidebar_counts())
+}
+
+#[tauri::command]
+pub fn get_app_preferences(core: AppCore<'_>) -> Ipc<AppPreferences> {
+    ipc(core.db.app_preferences())
+}
+
+#[tauri::command]
+pub fn save_app_preferences(core: AppCore<'_>, req: AppPreferencesUpdate) -> Ipc<AppPreferences> {
+    ipc(core.db.save_app_preferences(req))
 }
 
 #[tauri::command]
@@ -410,6 +458,28 @@ pub async fn sync_account(
 #[tauri::command]
 pub async fn sync_all_accounts(app: AppHandle, core: AppCore<'_>) -> Ipc<Vec<SyncResult>> {
     ipc(sync::run_all(&app, &core).await)
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub async fn complete_mobile_oauth(app: AppHandle, callback_url: String) -> Ipc<()> {
+    ipc(oauth::complete_mobile(&app, &callback_url).await)
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub async fn sync_mobile_incremental(
+    app: AppHandle,
+    core: AppCore<'_>,
+    account_id: String,
+) -> Ipc<sync::MobileSyncResult> {
+    ipc(sync::run_incremental(&app, &core, &account_id).await)
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub fn cancel_mobile_sync(core: AppCore<'_>, account_id: String) -> Ipc<bool> {
+    ipc(core.mobile_sync.cancel(&account_id))
 }
 
 #[tauri::command]
@@ -469,8 +539,12 @@ async fn set_flag(core: &Core, id: i64, starred: bool, value: bool) -> Result<()
 }
 
 #[tauri::command]
-pub async fn mark_read(core: AppCore<'_>, message_id: i64, read: bool) -> Ipc<()> {
-    ipc(set_flag(&core, message_id, false, read).await)
+pub async fn mark_read(app: AppHandle, core: AppCore<'_>, message_id: i64, read: bool) -> Ipc<()> {
+    let result = ipc(set_flag(&core, message_id, false, read).await);
+    if result.is_ok() {
+        sync::refresh_unread(&app);
+    }
+    result
 }
 
 #[tauri::command]
@@ -488,12 +562,13 @@ pub fn snooze_message(core: AppCore<'_>, message_id: i64, until: Option<i64>) ->
 
 #[tauri::command]
 pub async fn move_message(
+    app: AppHandle,
     core: AppCore<'_>,
     message_id: i64,
     target: String,
     folder_id: Option<i64>,
 ) -> Ipc<()> {
-    ipc(async {
+    let result = ipc(async {
         let initial = core.db.location(message_id)?;
         let gate = core.gate(&core.db.account(&initial.account_id)?.email)?;
         let _guard = gate.lock().await;
@@ -542,7 +617,9 @@ pub async fn move_message(
                 ))
             })
     }
-    .await)
+    .await);
+    sync::refresh_unread(&app);
+    result
 }
 
 fn safe_filename(input: &str) -> String {
@@ -771,12 +848,13 @@ pub struct MarkFailure {
 
 #[tauri::command]
 pub async fn mark_messages_read(
+    app: AppHandle,
     core: AppCore<'_>,
     message_ids: Vec<i64>,
     read: bool,
 ) -> Ipc<Vec<MarkFailure>> {
     use std::collections::{BTreeMap, BTreeSet};
-    ipc(async {
+    let result = ipc(async {
         if message_ids.len() > 2000 {
             return Err(Error::invalid("一次最多批量标记 2000 封邮件"));
         }
@@ -889,7 +967,9 @@ pub async fn mark_messages_read(
         }
         Ok(failures)
     }
-    .await)
+    .await);
+    sync::refresh_unread(&app);
+    result
 }
 
 #[cfg(test)]
@@ -950,7 +1030,10 @@ mod tests {
 
     #[tokio::test]
     async fn reauth_only_updates_original_account_after_verification() {
-        let core = Core::new(db::Database::open(Path::new(":memory:")).unwrap());
+        let core = Core::new(
+            db::Database::open(Path::new(":memory:")).unwrap(),
+            crate::store::Vault::open(&std::env::temp_dir()).unwrap(),
+        );
         let mut config = custom_config();
         validate_config(&mut config).unwrap();
         let account = Account {

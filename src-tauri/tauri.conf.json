@@ -25,6 +25,13 @@
       "csp": null
     }
   },
+  "plugins": {
+    "deep-link": {
+      "mobile": [
+        { "scheme": ["mailhub"], "host": "oauth", "path": ["/callback"] }
+      ]
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "all",

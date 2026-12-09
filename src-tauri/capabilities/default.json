@@ -1,10 +1,19 @@
-{
-  "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "default",
-  "description": "Default capability for MailHub main window",
-  "windows": ["main"],
-  "permissions": [
-    "core:default",
-    "opener:default"
-  ]
-}
+[
+  {
+    "identifier": "default",
+    "description": "Default capability for MailHub main window",
+    "windows": ["main"],
+    "permissions": ["core:default", "opener:default"]
+  },
+  {
+    "identifier": "desktop-notifications",
+    "description": "Native notification capability for the desktop main window",
+    "platforms": ["linux", "macOS", "windows"],
+    "windows": ["main"],
+    "permissions": [
+      "notification:allow-is-permission-granted",
+      "notification:allow-request-permission",
+      "notification:allow-show"
+    ]
+  }
+]

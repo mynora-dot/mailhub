@@ -236,6 +236,14 @@ pub struct OutgoingAttachment {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InlineAttachment {
+    pub cid: String,
+    #[serde(flatten)]
+    pub file: OutgoingAttachment,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OutgoingMail {
     pub account_id: String,
     #[serde(default)]
@@ -249,13 +257,68 @@ pub struct OutgoingMail {
     #[serde(default)]
     pub body: String,
     pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_body: Option<String>,
     #[serde(default)]
     pub attachments: Vec<OutgoingAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_attachments: Vec<InlineAttachment>,
     pub draft_id: Option<i64>,
     pub reply_to_id: Option<i64>,
     pub in_reply_to: Option<String>,
     #[serde(default)]
     pub references: Vec<String>,
+}
+
+impl OutgoingMail {
+    pub(crate) fn rich_body(&self) -> Option<&str> {
+        self.html_body.as_deref().or(self.html.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AppPreferences {
+    pub close_to_tray: bool,
+    pub notifications_enabled: bool,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            close_to_tray: false,
+            notifications_enabled: true,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AppPreferencesUpdate {
+    pub close_to_tray: Option<bool>,
+    pub notifications_enabled: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PagedMessages {
+    pub items: Vec<MessageSummary>,
+    pub total: u64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub struct FolderCount {
+    pub total: u64,
+    pub unread: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarCounts {
+    pub folders: std::collections::BTreeMap<String, FolderCount>,
+    pub account_unread: std::collections::BTreeMap<String, u64>,
+    pub unread_total: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]

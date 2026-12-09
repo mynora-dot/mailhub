@@ -4,6 +4,7 @@ CREATE TABLE accounts (
     account_json TEXT NOT NULL
 );
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE folders (
     id INTEGER PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -49,6 +50,7 @@ CREATE TABLE messages (
 CREATE INDEX messages_by_date ON messages(sent_at DESC, id DESC);
 CREATE INDEX messages_by_header_id ON messages(account_id, message_id);
 CREATE INDEX messages_by_thread ON messages(account_id, thread_key, sent_at);
+CREATE INDEX unread_messages ON messages(unread) WHERE unread = 1;
 CREATE TABLE attachments (
     message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     part_index INTEGER NOT NULL,
@@ -56,6 +58,7 @@ CREATE TABLE attachments (
     mime_type TEXT NOT NULL,
     size INTEGER NOT NULL,
     bytes BLOB,
+    content_id TEXT,
     PRIMARY KEY (message_id, part_index)
 );
 -- Trigrams support substrings in Chinese text and Latin email addresses.
@@ -78,4 +81,4 @@ AFTER UPDATE OF sender, sender_email, subject, text_body, snippet, otp, attachme
     INSERT INTO message_fts(rowid, sender, sender_email, subject, text_body, snippet, otp, attachment_names)
     VALUES (new.id, new.sender, new.sender_email, new.subject, new.text_body, new.snippet, new.otp, new.attachment_names);
 END;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;

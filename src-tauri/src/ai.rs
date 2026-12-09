@@ -4,7 +4,7 @@ use crate::{
     core::Core,
     error::{Error, Result},
     proxy::Route,
-    store::{self, Slot},
+    store::Slot,
     sync,
 };
 use reqwest::{header, RequestBuilder, StatusCode};
@@ -148,7 +148,7 @@ pub async fn get_config(core: &Core) -> Result<ConfigView> {
     let _guard = core.ai_lock.lock().await;
     let config = read_config(core)?;
     let endpoint = config.endpoint()?;
-    let raw = store::load(KEY_ID, Slot::AiApiKey).await?;
+    let raw = core.vault.load(KEY_ID, Slot::AiApiKey).await?;
     let has_api_key = key_for(raw.as_deref(), config.provider, &endpoint).is_some();
     Ok(ConfigView {
         config,
@@ -160,7 +160,7 @@ pub async fn save_config(core: &Core, req: SaveConfig) -> Result<ConfigView> {
     let mut config = req.config;
     let endpoint = config.validate()?;
     let _guard = core.ai_lock.lock().await;
-    let raw = store::load(KEY_ID, Slot::AiApiKey).await?;
+    let raw = core.vault.load(KEY_ID, Slot::AiApiKey).await?;
     let encoded = serde_json::to_string(&config)?;
     let supplied = req
         .api_key
@@ -188,11 +188,11 @@ pub async fn save_config(core: &Core, req: SaveConfig) -> Result<ConfigView> {
     };
     let changed = next != raw;
     if changed {
-        write_key(next.as_deref()).await?;
+        write_key(core, next.as_deref()).await?;
     }
     if let Err(error) = core.db.set_setting(SETTING, &encoded) {
         if changed {
-            write_key(raw.as_deref()).await?;
+            write_key(core, raw.as_deref()).await?;
         }
         return Err(error);
     }
@@ -202,10 +202,10 @@ pub async fn save_config(core: &Core, req: SaveConfig) -> Result<ConfigView> {
     })
 }
 
-async fn write_key(raw: Option<&str>) -> Result<()> {
+async fn write_key(core: &Core, raw: Option<&str>) -> Result<()> {
     match raw {
-        Some(raw) => store::save(KEY_ID, Slot::AiApiKey, raw).await,
-        None => store::remove(KEY_ID, Slot::AiApiKey).await,
+        Some(raw) => core.vault.save(KEY_ID, Slot::AiApiKey, raw).await,
+        None => core.vault.remove(KEY_ID, Slot::AiApiKey).await,
     }
 }
 
@@ -250,7 +250,7 @@ impl Model {
         let _guard = core.ai_lock.lock().await;
         let config = read_config(core)?;
         let endpoint = config.endpoint()?;
-        let raw = store::load(KEY_ID, Slot::AiApiKey).await?;
+        let raw = core.vault.load(KEY_ID, Slot::AiApiKey).await?;
         let key = key_for(raw.as_deref(), config.provider, &endpoint);
         if key.is_none() && !(config.provider == Provider::Ollama && is_loopback(&endpoint)) {
             return Err(Error::invalid(

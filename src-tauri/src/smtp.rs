@@ -19,6 +19,7 @@ use lettre::{
     Message,
 };
 use std::{
+    collections::HashSet,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -33,6 +34,7 @@ use tokio_rustls::client::TlsStream;
 
 pub struct OutgoingFiles {
     metadata: Vec<AttachmentMeta>,
+    inline_cids: Vec<String>,
     pub bytes: Vec<Vec<u8>>,
 }
 
@@ -40,13 +42,35 @@ const MAX_ATTACHMENTS: usize = 40;
 const MAX_BYTES: usize = 24 * 1024 * 1024;
 
 pub fn prepare_files(mail: &OutgoingMail) -> Result<OutgoingFiles> {
-    if mail.attachments.len() > MAX_ATTACHMENTS {
+    if mail.attachments.len() + mail.inline_attachments.len() > MAX_ATTACHMENTS {
         return Err(Error::invalid("一封邮件最多可添加 40 个附件"));
+    }
+    if !mail.inline_attachments.is_empty() && mail.rich_body().is_none_or(str::is_empty) {
+        return Err(Error::invalid("内联图片需要 HTML 正文"));
+    }
+    let mut seen = HashSet::new();
+    let mut inline_cids = Vec::new();
+    for item in &mail.inline_attachments {
+        let cid = &item.cid;
+        if cid.is_empty()
+            || cid.len() > 200
+            || !cid
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-_+@".contains(&c))
+            || !seen.insert(cid.to_ascii_lowercase())
+        {
+            return Err(Error::invalid("内联图片的 CID 无效或重复"));
+        }
+        inline_cids.push(cid.clone());
     }
     let mut metadata = Vec::new();
     let mut bytes = Vec::new();
     let mut size = 0usize;
-    for (index, item) in mail.attachments.iter().enumerate() {
+    let files = mail
+        .attachments
+        .iter()
+        .chain(mail.inline_attachments.iter().map(|item| &item.file));
+    for (index, item) in files.enumerate() {
         let name = item.name.trim();
         if name.is_empty() || name.chars().any(char::is_control) || name.contains(['/', '\\']) {
             return Err(Error::invalid("附件文件名无效"));
@@ -68,6 +92,13 @@ pub fn prepare_files(mail: &OutgoingMail) -> Result<OutgoingFiles> {
                 .to_owned()
         });
         ContentType::parse(&mime_type).map_err(|_| Error::invalid("附件 MIME 类型无效"))?;
+        if index >= mail.attachments.len()
+            && !mime_type
+                .split_once('/')
+                .is_some_and(|(main, _)| main.trim().eq_ignore_ascii_case("image"))
+        {
+            return Err(Error::invalid("内联附件必须是图片"));
+        }
         metadata.push(AttachmentMeta {
             index,
             name: name.into(),
@@ -76,7 +107,11 @@ pub fn prepare_files(mail: &OutgoingMail) -> Result<OutgoingFiles> {
         });
         bytes.push(data);
     }
-    Ok(OutgoingFiles { metadata, bytes })
+    Ok(OutgoingFiles {
+        metadata,
+        inline_cids,
+        bytes,
+    })
 }
 
 fn recipients(field: &str) -> Result<Vec<Mailbox>> {
@@ -111,10 +146,10 @@ pub fn validate(mail: &OutgoingMail) -> Result<()> {
         return Err(Error::invalid("邮件主题不能包含控制字符"));
     }
     if mail.body.len() > 8 * 1024 * 1024
-        || mail
-            .html
-            .as_ref()
-            .is_some_and(|value| value.len() > 8 * 1024 * 1024)
+        || [mail.html.as_deref(), mail.html_body.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|value| value.len() > 8 * 1024 * 1024)
     {
         return Err(Error::invalid("邮件正文超过 8 MiB"));
     }
@@ -131,6 +166,25 @@ pub fn validate(mail: &OutgoingMail) -> Result<()> {
         return Err(Error::invalid("回复或转发的邮件头无效"));
     }
     Ok(())
+}
+
+fn plain_body(mail: &OutgoingMail) -> String {
+    if mail.body.trim().is_empty() {
+        if let Some(html) = mail.rich_body() {
+            return mail_parser::decoders::html::html_to_text(html);
+        }
+    }
+    mail.body.clone()
+}
+
+fn attachment_part(
+    files: &OutgoingFiles,
+    metadata: &AttachmentMeta,
+    attachment: Attachment,
+) -> Result<SinglePart> {
+    let content_type = ContentType::parse(&metadata.mime_type)
+        .map_err(|_| Error::invalid("附件 MIME 类型无效"))?;
+    Ok(attachment.body(files.bytes[metadata.index].clone(), content_type))
 }
 
 pub fn build(account: &Account, mail: &OutgoingMail, files: &OutgoingFiles) -> Result<Message> {
@@ -176,31 +230,50 @@ pub fn build(account: &Account, mail: &OutgoingMail, files: &OutgoingFiles) -> R
             .collect::<Vec<_>>();
         builder = builder.references(ids.join(" "));
     }
-    let result = match (&mail.html, files.metadata.is_empty()) {
-        (Some(html), true) => builder.multipart(MultiPart::alternative_plain_html(
-            mail.body.clone(),
-            html.clone(),
-        )),
-        (None, true) => builder.singlepart(SinglePart::plain(mail.body.clone())),
-        (html, false) => {
-            let mut mixed = if let Some(html) = html {
-                MultiPart::mixed().multipart(MultiPart::alternative_plain_html(
-                    mail.body.clone(),
-                    html.clone(),
-                ))
-            } else {
-                MultiPart::mixed().singlepart(SinglePart::plain(mail.body.clone()))
-            };
-            for meta in &files.metadata {
-                let content_type = ContentType::parse(&meta.mime_type)
-                    .map_err(|_| Error::invalid("附件 MIME 类型无效"))?;
-                mixed = mixed.singlepart(
-                    Attachment::new(meta.name.clone())
-                        .body(files.bytes[meta.index].clone(), content_type),
-                );
+    let (regular, inline) = files.metadata.split_at(mail.attachments.len());
+    let plain = SinglePart::plain(plain_body(mail));
+    let alternative = if let Some(html) = mail.rich_body() {
+        let html = SinglePart::html(html.to_owned());
+        let alternative = MultiPart::alternative().singlepart(plain.clone());
+        if inline.is_empty() {
+            Some(alternative.singlepart(html))
+        } else {
+            let boundary = uuid::Uuid::new_v4();
+            let content_type = ContentType::parse(&format!(
+                "multipart/related; boundary=\"{boundary}\"; type=\"text/html\""
+            ))
+            .map_err(|_| Error::invalid("无法构建内联图片 MIME 结构"))?;
+            let mut related = MultiPart::builder().header(content_type).singlepart(html);
+            for (meta, cid) in inline.iter().zip(&files.inline_cids) {
+                related = related.singlepart(attachment_part(
+                    files,
+                    meta,
+                    Attachment::new_inline_with_name(cid.clone(), meta.name.clone()),
+                )?);
             }
-            builder.multipart(mixed)
+            Some(alternative.multipart(related))
         }
+    } else {
+        None
+    };
+    let result = if regular.is_empty() {
+        match alternative {
+            Some(alternative) => builder.multipart(alternative),
+            None => builder.singlepart(plain),
+        }
+    } else {
+        let mut mixed = match alternative {
+            Some(alternative) => MultiPart::mixed().multipart(alternative),
+            None => MultiPart::mixed().singlepart(plain),
+        };
+        for meta in regular {
+            mixed = mixed.singlepart(attachment_part(
+                files,
+                meta,
+                Attachment::new(meta.name.clone()),
+            )?);
+        }
+        builder.multipart(mixed)
     };
     result.map_err(|error| Error::invalid(format!("无法构建待发送的邮件（{error}）")))
 }
@@ -222,13 +295,14 @@ pub fn local_copy(
             date: db::now(),
             ..MessageHeader::default()
         });
-    let safe = mail.html.as_deref().map(parse::sanitize_html);
+    let safe = mail.rich_body().map(parse::sanitize_html);
+    let text = plain_body(mail);
     let body = Body {
-        text: mail.body.clone(),
-        snippet: parse::snippet(&mail.body),
+        snippet: parse::snippet(&text),
         html_with_images: safe.as_ref().and_then(|safe| safe.opted_in.clone()),
         html: safe.map(|safe| safe.blocked),
-        otp: parse::extract_otp(&mail.subject).or_else(|| parse::extract_otp(&mail.body)),
+        otp: parse::extract_otp(&mail.subject).or_else(|| parse::extract_otp(&text)),
+        text,
         attachments: files.metadata.clone(),
     };
     (header, body)

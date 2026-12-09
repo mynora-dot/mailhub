@@ -10,19 +10,43 @@ use crate::{
     proxy::Route,
     store::Secret,
 };
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
+#[cfg(desktop)]
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use tauri::{AppHandle, Emitter};
+#[cfg(desktop)]
 use tokio::task::JoinHandle;
+
+#[cfg(mobile)]
+mod mobile;
+#[cfg(mobile)]
+pub use mobile::{run_incremental, MobileSync, MobileSyncResult};
 
 pub const STATUS_EVENT: &str = "mailhub://sync-status";
 pub const NEW_MAIL_EVENT: &str = "mailhub://new-mail";
 const HEADERS: usize = 60;
 const WARM_BODY_BYTES: u32 = 768 * 1024;
 const BODY_CACHE_PER_SYNC: usize = 60;
+
+pub fn refresh_unread(_app: &AppHandle) {
+    #[cfg(desktop)]
+    crate::tray::refresh(_app);
+}
+
+fn publish_new_mail(app: &AppHandle, _core: &Core, account_id: &str, new_ids: Vec<i64>) {
+    if new_ids.is_empty() {
+        return;
+    }
+    #[cfg(desktop)]
+    crate::tray::notify_new_mail(app, _core, &new_ids);
+    let _ = app.emit(
+        NEW_MAIL_EVENT,
+        NewMailEvent {
+            account_id: account_id.to_owned(),
+            message_ids: new_ids,
+        },
+    );
+}
 
 fn emit_status(
     app: &AppHandle,
@@ -234,25 +258,19 @@ async fn run_mode(app: &AppHandle, core: &Core, id: &str, full: bool) -> SyncRes
         result
     }
     .await;
-    if !new_ids.is_empty() {
-        let _ = app.emit(
-            NEW_MAIL_EVENT,
-            NewMailEvent {
-                account_id: id.to_owned(),
-                message_ids: new_ids.clone(),
-            },
-        );
-    }
+    let new_messages = new_ids.len();
+    publish_new_mail(app, core, id, new_ids);
+    refresh_unread(app);
     let phase = match &result {
         Ok(_) => "done",
         Err(Error::Auth(_)) => "auth_error",
         Err(_) => "error",
     };
     let error = result.err().map(|error| error.to_string());
-    emit_status(app, id, phase, None, 0, 0, new_ids.len(), error.clone());
+    emit_status(app, id, phase, None, 0, 0, new_messages, error.clone());
     SyncResult {
         account_id: id.to_owned(),
-        new_messages: new_ids.len(),
+        new_messages,
         error,
     }
 }
@@ -331,6 +349,7 @@ pub async fn attachment(
     Ok((meta, bytes))
 }
 
+#[cfg(desktop)]
 async fn idle_once(core: &Core, id: &str) -> Result<()> {
     let account = core.db.account(id)?;
     let gate = core.gate(&account.email)?;
@@ -343,6 +362,7 @@ async fn idle_once(core: &Core, id: &str) -> Result<()> {
     imap::idle(session).await
 }
 
+#[cfg(desktop)]
 async fn supervise_account(app: AppHandle, core: Arc<Core>, id: String) {
     let mut last_full: Option<Instant> = None;
     loop {
@@ -364,6 +384,7 @@ async fn supervise_account(app: AppHandle, core: Arc<Core>, id: String) {
     }
 }
 
+#[cfg(desktop)]
 pub async fn background(app: AppHandle, core: Arc<Core>) {
     let mut workers: HashMap<String, JoinHandle<()>> = HashMap::new();
     loop {

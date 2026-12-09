@@ -2,7 +2,9 @@
 
 use crate::error::{Error, Result};
 use crate::model::{
-    Account, AttachmentMeta, Folder, MessageBody, MessageHeader, MessageSummary, OutgoingMail,
+    Account, AppPreferences, AppPreferencesUpdate, AttachmentMeta, Folder, FolderCount,
+    InlineAttachment, MessageBody, MessageHeader, MessageSummary, OutgoingAttachment, OutgoingMail,
+    PagedMessages, SidebarCounts,
 };
 use crate::parse::{self, Body};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -24,6 +26,11 @@ pub fn now() -> i64 {
 
 const EFFECTIVE_FOLDER: &str = "CASE WHEN m.snoozed_until > unixepoch() THEN 'snoozed'
     WHEN m.local_archive THEN 'archive' ELSE coalesce(m.local_role, f.role, 'custom') END";
+const STARRED: &str = "m.starred AND coalesce(m.local_role,f.role,'custom') <> 'trash'";
+const MESSAGE_SOURCE: &str = " FROM messages m LEFT JOIN folders f ON f.id=m.folder_id";
+const SIDEBAR_ROLES: &[&str] = &[
+    "inbox", "starred", "snoozed", "sent", "drafts", "archive", "trash", "junk", "custom",
+];
 const SUMMARY_FIELDS: &str =
     "m.thread_key, m.message_id, m.in_reply_to, m.refs, m.sender, m.sender_email, m.reply_to,
     m.subject, m.sent_at, m.snippet, m.unread, m.starred, m.otp, m.snoozed_until,
@@ -107,6 +114,70 @@ fn attachment_row(row: &Row<'_>) -> rusqlite::Result<AttachmentMeta> {
     })
 }
 
+fn read_preferences(connection: &Connection) -> Result<AppPreferences> {
+    Ok(connection
+        .query_row(
+            "SELECT value FROM app_settings WHERE key='preferences'",
+            [],
+            |row| decode_json(row.get_ref(0)?.as_str()?, 0),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+fn message_filter(
+    account_id: Option<&str>,
+    folder: Option<&str>,
+    query: &str,
+) -> (String, Vec<Value>) {
+    let mut sql = format!("{MESSAGE_SOURCE} WHERE 1=1");
+    let mut args = Vec::<Value>::new();
+    if let Some(account_id) = account_id {
+        sql.push_str(" AND m.account_id=?");
+        args.push(account_id.to_owned().into());
+    }
+    if let Some(folder) = folder {
+        if folder == "starred" {
+            sql.push_str(&format!(" AND ({STARRED})"));
+        } else {
+            sql.push_str(&format!(" AND ({EFFECTIVE_FOLDER})=?"));
+            args.push(folder.to_owned().into());
+        }
+    }
+    let query: String = query.trim().chars().take(256).collect();
+    if !query.is_empty() {
+        if query.chars().count() >= 3 {
+            sql.push_str(" AND m.id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)");
+            args.push(format!("\"{}\"", query.replace('"', "\"\"")).into());
+        } else {
+            // Trigram FTS cannot index a one or two character phrase.
+            sql.push_str(" AND instr(lower(m.sender||' '||m.sender_email||' '||m.subject||' '||m.text_body||' '||coalesce(m.otp,'')||' '||m.attachment_names),lower(?))>0");
+            args.push(query.into());
+        }
+    }
+    (sql, args)
+}
+
+fn message_items(
+    connection: &Connection,
+    filter: &str,
+    mut args: Vec<Value>,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<MessageSummary>> {
+    let sql = format!(
+        "SELECT m.id,m.account_id,{EFFECTIVE_FOLDER},{SUMMARY_FIELDS}{filter}
+         ORDER BY m.sent_at DESC,m.id DESC LIMIT ? OFFSET ?"
+    );
+    args.extend([
+        i64::from(limit.clamp(1, 1000)).into(),
+        i64::from(offset).into(),
+    ]);
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(params_from_iter(args), summary)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         Self::initialize(Connection::open(path)?)
@@ -121,10 +192,18 @@ impl Database {
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1 => tx.execute_batch(
-                "ALTER TABLE folders ADD COLUMN last_synced_uid INTEGER; PRAGMA user_version=2",
-            )?,
-            2 => (),
+            1 | 2 => {
+                if version == 1 {
+                    tx.execute_batch("ALTER TABLE folders ADD COLUMN last_synced_uid INTEGER;")?;
+                }
+                tx.execute_batch(
+                    "CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     ALTER TABLE attachments ADD COLUMN content_id TEXT;
+                     CREATE INDEX unread_messages ON messages(unread) WHERE unread = 1;
+                     PRAGMA user_version = 3;",
+                )?;
+            }
+            3 => (),
             _ => return Err(Error::invalid("邮件数据库来自较新版本，请升级 MailHub")),
         }
         tx.commit()?;
@@ -149,6 +228,30 @@ impl Database {
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         self.lock()?.execute("INSERT INTO settings VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value])?;
         Ok(())
+    }
+
+    pub fn app_preferences(&self) -> Result<AppPreferences> {
+        let connection = self.lock()?;
+        read_preferences(&connection)
+    }
+
+    pub fn save_app_preferences(&self, update: AppPreferencesUpdate) -> Result<AppPreferences> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut preferences = read_preferences(&tx)?;
+        if let Some(enabled) = update.close_to_tray {
+            preferences.close_to_tray = enabled;
+        }
+        if let Some(enabled) = update.notifications_enabled {
+            preferences.notifications_enabled = enabled;
+        }
+        tx.execute(
+            "INSERT INTO app_settings VALUES ('preferences', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [serde_json::to_string(&preferences)?],
+        )?;
+        tx.commit()?;
+        Ok(preferences)
     }
 
     pub fn accounts(&self) -> Result<Vec<Account>> {
@@ -217,6 +320,39 @@ impl Database {
         let connection = self.lock()?;
         let mut query = connection.prepare(&format!("{SELECT_FOLDER} WHERE account_id=?1 ORDER BY CASE role WHEN 'inbox' THEN 0 ELSE 1 END, path"))?;
         let rows = query.query_map([account_id], folder_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[cfg(mobile)]
+    pub fn ensure_inbox(&self, account_id: &str) -> Result<Folder> {
+        let connection = self.lock()?;
+        let sql =
+            format!("{SELECT_FOLDER} WHERE account_id=?1 AND role='inbox' ORDER BY id LIMIT 1");
+        if let Some(folder) = connection
+            .query_row(&sql, [account_id], folder_row)
+            .optional()?
+        {
+            return Ok(folder);
+        }
+        connection.execute(
+            "INSERT INTO folders(account_id,path,name,role) VALUES (?1,'INBOX','收件箱','inbox')
+             ON CONFLICT(account_id,path) DO UPDATE SET role='inbox'",
+            [account_id],
+        )?;
+        Ok(connection.query_row(&sql, [account_id], folder_row)?)
+    }
+
+    #[cfg(mobile)]
+    pub fn cached_uids_in_range(
+        &self,
+        folder_id: i64,
+        start: u32,
+        end: u32,
+    ) -> Result<HashSet<u32>> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT uid FROM messages WHERE folder_id=?1 AND uid BETWEEN ?2 AND ?3")?;
+        let rows = statement.query_map(params![folder_id, start, end], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -379,7 +515,7 @@ impl Database {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<MessageSummary>> {
-        self.query_messages(account_id, folder, "", limit, offset)
+        self.search("", account_id, folder, limit, offset)
     }
 
     pub fn search(
@@ -388,56 +524,96 @@ impl Database {
         account_id: Option<&str>,
         folder: Option<&str>,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<MessageSummary>> {
-        self.query_messages(account_id, folder, query, limit, 0)
+        let (filter, args) = message_filter(account_id, folder, query);
+        let connection = self.lock()?;
+        message_items(&connection, &filter, args, limit, offset)
     }
 
-    fn query_messages(
+    pub fn message_page(
         &self,
         account_id: Option<&str>,
         folder: Option<&str>,
         query: &str,
         limit: u32,
         offset: u32,
-    ) -> Result<Vec<MessageSummary>> {
+    ) -> Result<PagedMessages> {
+        let (filter, args) = message_filter(account_id, folder, query);
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let total = tx.query_row(
+            &format!("SELECT count(*){filter}"),
+            params_from_iter(&args),
+            |row| row.get::<_, u64>(0),
+        )?;
+        let items = message_items(&tx, &filter, args, limit, offset)?;
+        tx.commit()?;
+        Ok(PagedMessages {
+            has_more: u64::from(offset) + (items.len() as u64) < total,
+            total,
+            items,
+        })
+    }
+
+    pub fn sidebar_counts(&self) -> Result<SidebarCounts> {
         let connection = self.lock()?;
-        let mut sql = format!("SELECT m.id,m.account_id,{EFFECTIVE_FOLDER},{SUMMARY_FIELDS} FROM messages m LEFT JOIN folders f ON f.id=m.folder_id WHERE 1=1");
-        let mut args = Vec::<Value>::new();
-        if let Some(account_id) = account_id {
-            sql.push_str(" AND m.account_id=?");
-            args.push(account_id.to_owned().into());
-        }
-        if let Some(folder) = folder {
-            if folder == "starred" {
-                sql.push_str(
-                    " AND m.starred AND coalesce(m.local_role,f.role,'custom') <> 'trash'",
-                );
-            } else {
-                sql.push_str(&format!(" AND ({EFFECTIVE_FOLDER})=?"));
-                args.push(folder.to_owned().into());
+        let mut statement = connection.prepare(&format!(
+            "SELECT a.id, counts.role, counts.total, counts.unread, counts.starred, counts.unread_starred
+             FROM accounts a LEFT JOIN (
+                SELECT m.account_id, {EFFECTIVE_FOLDER} AS role, count(*) AS total,
+                       sum(m.unread) AS unread, sum({STARRED}) AS starred,
+                       sum(m.unread AND ({STARRED})) AS unread_starred
+                       {MESSAGE_SOURCE} GROUP BY m.account_id, 2
+             ) counts ON counts.account_id=a.id"
+        ))?;
+        let mut counts = SidebarCounts {
+            folders: SIDEBAR_ROLES
+                .iter()
+                .map(|&role| (role.to_owned(), FolderCount::default()))
+                .collect(),
+            account_unread: Default::default(),
+            unread_total: 0,
+        };
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let inbox_unread = counts.account_unread.entry(row.get(0)?).or_default();
+            if let Some(role) = row.get::<_, Option<String>>(1)? {
+                let unread = row.get::<_, u64>(3)?;
+                counts.unread_total += unread;
+                if role == "inbox" {
+                    *inbox_unread += unread;
+                }
+                let bucket = counts.folders.entry(role).or_default();
+                bucket.total += row.get::<_, u64>(2)?;
+                bucket.unread += unread;
+                let starred = counts.folders.entry("starred".into()).or_default();
+                starred.total += row.get::<_, u64>(4)?;
+                starred.unread += row.get::<_, u64>(5)?;
             }
         }
-        let query: String = query.trim().chars().take(256).collect();
-        if !query.is_empty() {
-            if query.chars().count() >= 3 {
-                sql.push_str(
-                    " AND m.id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)",
-                );
-                args.push(format!("\"{}\"", query.replace('"', "\"\"")).into());
-            } else {
-                // FTS5's trigram tokenizer cannot index a one or two character phrase.
-                sql.push_str(" AND instr(lower(m.sender||' '||m.sender_email||' '||m.subject||' '||m.text_body||' '||coalesce(m.otp,'')||' '||m.attachment_names),lower(?))>0");
-                args.push(query.into());
-            }
-        }
-        sql.push_str(" ORDER BY m.sent_at DESC,m.id DESC LIMIT ? OFFSET ?");
-        args.extend([
-            i64::from(limit.clamp(1, 1000)).into(),
-            i64::from(offset).into(),
-        ]);
-        let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(args), summary)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        Ok(counts)
+    }
+
+    #[cfg(desktop)]
+    pub fn unread_count(&self) -> Result<u64> {
+        Ok(self
+            .lock()?
+            .query_row("SELECT count(*) FROM messages WHERE unread=1", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    #[cfg(desktop)]
+    pub fn notification_details(&self, id: i64) -> Result<Option<(String, String)>> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT sender,subject FROM messages WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 
     pub fn related(&self, message: &MessageSummary) -> Result<Vec<MessageSummary>> {
@@ -585,16 +761,23 @@ impl Database {
             .optional()?
             .ok_or_else(|| Error::invalid("找不到本地草稿"))?;
         let mut statement = connection.prepare(
-            "SELECT name,mime_type,bytes FROM attachments WHERE message_id=?1 ORDER BY part_index",
+            "SELECT name,mime_type,bytes,content_id FROM attachments WHERE message_id=?1 ORDER BY part_index",
         )?;
-        let rows = statement.query_map([id], |r| {
-            Ok(crate::model::OutgoingAttachment {
+        let mut rows = statement.query([id])?;
+        while let Some(r) = rows.next()? {
+            let file = OutgoingAttachment {
                 name: r.get(0)?,
                 mime_type: r.get(1)?,
                 bytes_base64: STANDARD.encode(r.get::<_, Vec<u8>>(2)?),
-            })
-        })?;
-        draft.attachments = rows.collect::<rusqlite::Result<_>>()?;
+            };
+            if let Some(cid) = r.get(3)? {
+                draft
+                    .inline_attachments
+                    .push(InlineAttachment { cid, file });
+            } else {
+                draft.attachments.push(file);
+            }
+        }
         draft.draft_id = Some(id);
         Ok(draft)
     }
@@ -623,6 +806,7 @@ impl Database {
         let payload = if draft {
             let mut payload = outgoing.clone();
             payload.attachments.clear();
+            payload.inline_attachments.clear();
             Some(serde_json::to_string(&payload)?)
         } else {
             None
@@ -653,6 +837,12 @@ impl Database {
             tx.last_insert_rowid()
         };
         write_body(&tx, id, body, bytes)?;
+        for (i, attachment) in outgoing.inline_attachments.iter().enumerate() {
+            tx.execute(
+                "UPDATE attachments SET content_id=?3 WHERE message_id=?1 AND part_index=?2",
+                params![id, outgoing.attachments.len() + i, &attachment.cid],
+            )?;
+        }
         tx.commit()?;
         Ok(id)
     }
@@ -805,14 +995,17 @@ mod tests {
             rows[1].id
         );
         assert_eq!(
-            db.search("项目预算", Some("account"), Some("inbox"), 50)
+            db.search("项目预算", Some("account"), Some("inbox"), 50, 0)
                 .unwrap()[0]
                 .id,
             id
         );
-        assert_eq!(db.search("登录", None, None, 50).unwrap()[0].id, id);
-        assert_eq!(db.search("验收清单.pdf", None, None, 50).unwrap()[0].id, id);
-        assert!(db.search("\" OR *", None, None, 50).unwrap().is_empty());
+        assert_eq!(db.search("登录", None, None, 50, 0).unwrap()[0].id, id);
+        assert_eq!(
+            db.search("验收清单.pdf", None, None, 50, 0).unwrap()[0].id,
+            id
+        );
+        assert!(db.search("\" OR *", None, None, 50, 0).unwrap().is_empty());
         db.set_flag(id, Some(false), Some(true)).unwrap();
         db.snooze(id, Some(now() + 120)).unwrap();
         assert_eq!(db.list(None, Some("snoozed"), 50, 0).unwrap()[0].id, id);
@@ -827,7 +1020,7 @@ mod tests {
         assert_eq!(saved.summary.otp.as_deref(), Some("314159"));
         assert_eq!(saved.attachments[0].size, 3);
         db.set_uid_validity(&mut folder, 13).unwrap();
-        assert!(db.search("项目预算", None, None, 50).unwrap().is_empty());
+        assert!(db.search("项目预算", None, None, 50, 0).unwrap().is_empty());
         db.remove_account("account").unwrap();
         assert!(db.folders("account").unwrap().is_empty());
         drop(db);
@@ -847,6 +1040,8 @@ mod tests {
             subject: "项目交接".into(),
             body: "附件请查收".into(),
             html: None,
+            html_body: None,
+            inline_attachments: vec![],
             draft_id: None,
             reply_to_id: None,
             in_reply_to: Some("parent@example.test".into()),
@@ -887,5 +1082,179 @@ mod tests {
             .unwrap();
         db.remove_draft(id).unwrap();
         assert!(db.body(id, false).is_err());
+    }
+
+    #[test]
+    fn rich_draft_round_trip_and_related_mime() {
+        use mail_parser::{MessageParser, MimeHeaders, PartType};
+        let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let account = account();
+        db.save_account(&account).unwrap();
+        let html = "<p>截图在此：</p><img src=\"cid:screenshot@mailhub.test\">";
+        let mut mail: OutgoingMail = serde_json::from_value(serde_json::json!({
+            "accountId": "account",
+            "to": "to@example.test",
+            "html": "<p>旧字段</p>",
+            "htmlBody": html,
+            "inlineAttachments": [{
+                "cid": "screenshot@mailhub.test",
+                "name": "截图.png",
+                "mimeType": "image/png",
+                "bytesBase64": "YWJj"
+            }]
+        }))
+        .unwrap();
+        let files = crate::smtp::prepare_files(&mail).unwrap();
+        let (header, body) = crate::smtp::local_copy(&account, &mail, &files, None);
+        let id = db
+            .save_outgoing(&mail, &header, &body, &files.bytes, true)
+            .unwrap();
+        let draft = db.draft(id).unwrap();
+        assert_eq!(draft.html_body.as_deref(), Some(html));
+        assert_eq!(draft.html, mail.html);
+        assert!(draft.attachments.is_empty());
+        let inline = &draft.inline_attachments[0];
+        assert_eq!(inline.cid, "screenshot@mailhub.test");
+        assert_eq!(inline.file.mime_type.as_deref(), Some("image/png"));
+        assert_eq!(inline.file.name, "截图.png");
+        assert_eq!(inline.file.bytes_base64, "YWJj");
+        let wire = crate::smtp::build(&account, &draft, &files)
+            .unwrap()
+            .formatted();
+        let wire = MessageParser::default().parse(&wire).unwrap();
+        let PartType::Multipart(alternative) = &wire.parts[0].body else {
+            panic!("expected multipart/alternative");
+        };
+        assert!(wire.parts[0].is_content_type("multipart", "alternative"));
+        let [plain, related] = alternative.as_slice() else {
+            panic!("expected two alternatives")
+        };
+        assert!(
+            matches!(&wire.parts[*plain as usize].body, PartType::Text(text) if text.contains("截图在此"))
+        );
+        let part = &wire.parts[*related as usize];
+        assert!(part.is_content_type("multipart", "related"));
+        assert_eq!(
+            part.content_type().unwrap().attribute("type"),
+            Some("text/html")
+        );
+        let PartType::Multipart(related) = &part.body else {
+            panic!("expected HTML with related parts")
+        };
+        let [html_part, image_part] = related.as_slice() else {
+            panic!("expected HTML and image")
+        };
+        assert!(
+            matches!(&wire.parts[*html_part as usize].body, PartType::Html(text) if text.trim() == html)
+        );
+        let image = &wire.parts[*image_part as usize];
+        assert!(image.is_content_type("image", "png"));
+        assert_eq!(image.content_id(), Some("screenshot@mailhub.test"));
+        assert_eq!(image.contents(), b"abc");
+
+        mail.inline_attachments
+            .push(mail.inline_attachments[0].clone());
+        assert!(crate::smtp::prepare_files(&mail).is_err());
+        mail.inline_attachments.clear();
+        mail.draft_id = Some(id);
+        let files = crate::smtp::prepare_files(&mail).unwrap();
+        let (header, body) = crate::smtp::local_copy(&account, &mail, &files, None);
+        db.save_outgoing(&mail, &header, &body, &files.bytes, true)
+            .unwrap();
+        assert!(db.draft(id).unwrap().inline_attachments.is_empty());
+    }
+
+    #[test]
+    fn pages_and_sidebar_counts_follow_effective_folders() {
+        let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let mut account = account();
+        db.save_account(&account).unwrap();
+        account.id = "empty".into();
+        account.email = "empty@example.test".into();
+        db.save_account(&account).unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO messages(account_id, local_role, thread_key, sender, sender_email,
+                                  subject, sent_at, unread, starred, snoozed_until, local_archive)
+             VALUES
+                ('account','inbox','t','A','a@example.com','预算报告',20,1,1,NULL,0),
+                ('account','inbox','t','A','a@example.com','预算报告',20,0,0,NULL,0),
+                ('account','inbox','t','A','a@example.com','预算报告',10,1,0,unixepoch()+120,0),
+                ('account','inbox','t','A','a@example.com','归档邮件',5,1,1,NULL,1),
+                ('account','trash','t','A','a@example.com','删除邮件',5,1,1,NULL,0);",
+            )
+            .unwrap();
+        let first = db
+            .message_page(None, Some("inbox"), "预算报告", 1, 0)
+            .unwrap();
+        let second = db
+            .message_page(None, Some("inbox"), "预算报告", 1, 1)
+            .unwrap();
+        let empty = db
+            .message_page(None, Some("inbox"), "预算报告", 1, 20)
+            .unwrap();
+        assert_eq!(first.total, 2);
+        assert!(first.has_more);
+        assert_eq!(second.total, 2);
+        assert!(!second.has_more && !empty.has_more);
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.total, 2);
+        assert!(first.items[0].id > second.items[0].id);
+        assert!(db
+            .message_page(Some("empty"), None, "", 20, 0)
+            .unwrap()
+            .items
+            .is_empty());
+        let counts = db.sidebar_counts().unwrap();
+        assert_eq!(counts.account_unread["account"], 1);
+        assert_eq!(counts.account_unread["empty"], 0);
+        assert_eq!(counts.unread_total, 4);
+        for role in SIDEBAR_ROLES {
+            assert_eq!(
+                counts.folders[*role].total as usize,
+                db.list(None, Some(role), 50, 0).unwrap().len()
+            );
+        }
+        assert_eq!(
+            counts.folders["starred"],
+            FolderCount {
+                total: 2,
+                unread: 2
+            }
+        );
+        assert_eq!(counts.folders["snoozed"].unread, 1);
+        assert_eq!(counts.folders["archive"].unread, 1);
+    }
+
+    #[test]
+    fn existing_database_keeps_settings_and_gets_partial_preferences() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO settings VALUES ('proxy_url', 'system');
+             CREATE TABLE attachments (id INTEGER);
+             CREATE TABLE messages (unread INTEGER);
+             PRAGMA user_version=2;",
+            )
+            .unwrap();
+        let db = Database::initialize(connection).unwrap();
+        assert_eq!(db.setting("proxy_url").unwrap().as_deref(), Some("system"));
+        assert_eq!(db.app_preferences().unwrap(), AppPreferences::default());
+        db.save_app_preferences(AppPreferencesUpdate {
+            close_to_tray: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        let updated = db
+            .save_app_preferences(AppPreferencesUpdate {
+                notifications_enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(updated.close_to_tray);
+        assert!(!updated.notifications_enabled);
+        assert_eq!(db.app_preferences().unwrap(), updated);
     }
 }

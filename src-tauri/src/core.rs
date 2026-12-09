@@ -4,7 +4,7 @@ use crate::{
     model::{Account, AuthType, ConnectionConfig},
     oauth::{self, AccessToken},
     proxy::{Route, DEFAULT_PROXY},
-    store::{self, Secret, Slot},
+    store::{Secret, Slot, Vault},
 };
 use std::{
     collections::HashMap,
@@ -25,6 +25,9 @@ pub struct PreparedAccount {
 
 pub struct Core {
     pub db: Database,
+    pub vault: Vault,
+    #[cfg(mobile)]
+    pub mobile_sync: crate::sync::MobileSync,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub identity_lock: tokio::sync::Mutex<()>,
     pub ai_lock: tokio::sync::Mutex<()>,
@@ -39,9 +42,12 @@ fn lock<T>(value: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
 }
 
 impl Core {
-    pub fn new(db: Database) -> Self {
+    pub fn new(db: Database, vault: Vault) -> Self {
         Self {
             db,
+            vault,
+            #[cfg(mobile)]
+            mobile_sync: crate::sync::MobileSync::default(),
             locks: Mutex::new(HashMap::new()),
             identity_lock: tokio::sync::Mutex::new(()),
             ai_lock: tokio::sync::Mutex::new(()),
@@ -118,7 +124,7 @@ impl Core {
             PreparedCredential::Password(_) => Slot::Password,
             PreparedCredential::OAuth(_) => Slot::RefreshToken,
         };
-        let previous = store::load(&account.id, slot).await?;
+        let previous = self.vault.load(&account.id, slot).await?;
         let (secret, access) = match credential {
             PreparedCredential::Password(secret) => (secret, None),
             PreparedCredential::OAuth(tokens) => (
@@ -128,12 +134,12 @@ impl Core {
                 Some(tokens.access),
             ),
         };
-        store::save(&account.id, slot, &secret).await?;
+        self.vault.save(&account.id, slot, &secret).await?;
         if let Err(error) = self.db.save_account(account) {
             if let Some(old) = previous {
-                let _ = store::save(&account.id, slot, &old).await;
+                let _ = self.vault.save(&account.id, slot, &old).await;
             } else {
-                let _ = store::remove(&account.id, slot).await;
+                let _ = self.vault.remove(&account.id, slot).await;
             }
             return Err(error);
         }
@@ -148,7 +154,9 @@ impl Core {
     pub async fn secret(&self, account: &Account, route: &Route) -> Result<Secret> {
         let config = &account.config;
         if config.auth_type != AuthType::Oauth2 {
-            return store::load(&account.id, Slot::Password)
+            return self
+                .vault
+                .load(&account.id, Slot::Password)
                 .await?
                 .map(Secret::Password)
                 .ok_or_else(|| Error::Auth("找不到此邮箱的授权码或密码，请重新接入".into()));
@@ -162,12 +170,16 @@ impl Core {
         let provider = config
             .oauth_provider
             .ok_or_else(|| Error::invalid("此账号未配置 OAuth 服务商"))?;
-        let refresh = store::load(&account.id, Slot::RefreshToken)
+        let refresh = self
+            .vault
+            .load(&account.id, Slot::RefreshToken)
             .await?
             .ok_or_else(|| Error::Auth("此邮箱需要重新授权".into()))?;
         let tokens = oauth::refresh(provider, &refresh, route).await?;
         if let Some(next) = tokens.refresh.as_ref().filter(|next| **next != refresh) {
-            store::save(&account.id, Slot::RefreshToken, next).await?;
+            self.vault
+                .save(&account.id, Slot::RefreshToken, next)
+                .await?;
         }
         let access = tokens.access.value.clone();
         lock(&self.access)?.insert(account.id.clone(), tokens.access);
