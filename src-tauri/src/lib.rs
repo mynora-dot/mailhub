@@ -9,6 +9,7 @@ pub mod model;
 mod oauth;
 mod parse;
 mod proxy;
+mod rules;
 mod smtp;
 mod store;
 mod sync;
@@ -66,6 +67,10 @@ pub fn run() {
             commands::search_emails,
             commands::search_emails_paged,
             commands::get_sidebar_counts,
+            commands::list_rules,
+            commands::save_rule,
+            commands::delete_rule,
+            commands::apply_rules_now,
             commands::get_app_preferences,
             commands::save_app_preferences,
             commands::sync_account,

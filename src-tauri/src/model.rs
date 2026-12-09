@@ -319,6 +319,7 @@ pub struct SidebarCounts {
     pub folders: std::collections::BTreeMap<String, FolderCount>,
     pub account_unread: std::collections::BTreeMap<String, u64>,
     pub unread_total: u64,
+    pub next_snooze_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

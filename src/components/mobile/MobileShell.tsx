@@ -20,7 +20,6 @@ import {
 } from "lucide-react";
 import { useFilteredEmails } from "@/components/MailList";
 import { MailReader } from "@/components/MailReader";
-import { isMobilePlatform } from "@/hooks/useIsMobile";
 import { useMailStore } from "@/store/useMailStore";
 import type { AccountGroup, FolderId, MailFilter } from "@/types/mail";
 
@@ -52,6 +51,7 @@ export function MobileShell() {
   const searchQuery = useMailStore((s) => s.searchQuery);
   const selectedId = useMailStore((s) => s.selectedId);
   const syncing = useMailStore((s) => s.syncing);
+  const mobileSyncRunning = useMailStore((s) => s.mobileSyncRunning);
   const theme = useMailStore((s) => s.theme);
   const accent = useMailStore((s) => s.accent);
   const hasMore = useMailStore((s) => s.hasMore);
@@ -84,8 +84,9 @@ export function MobileShell() {
   );
 
   const inboxUnread = sidebarCounts
-    ? (sidebarCounts.folders.inbox?.unread ?? 0)
-    : emails.filter((e) => e.folder === "inbox" && e.unread).length;
+    ? (accountId === "all" ? sidebarCounts.folders.inbox?.unread : sidebarCounts.accountUnread[accountId]) ?? 0
+    : emails.filter((e) => e.folder === "inbox" && e.unread &&
+        (accountId === "all" || e.accountId === accountId)).length;
 
   const isSettings = tab === "settings";
   const topTitle = isSettings
@@ -127,8 +128,9 @@ export function MobileShell() {
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => (syncing && isMobilePlatform() ? cancelSync() : triggerSync())}
-              title={syncing ? "点击取消同步" : "立即增量同步"}
+              onClick={mobileSyncRunning ? cancelSync : triggerSync}
+              disabled={syncing && !mobileSyncRunning}
+              title={mobileSyncRunning ? "点击取消同步" : syncing ? "同步中" : "立即增量同步"}
               className="grid h-9 w-9 cursor-pointer place-items-center rounded-xl text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
             >
               <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin text-[var(--accent)]" : ""}`} />
@@ -405,7 +407,7 @@ export function MobileShell() {
       </div>
 
       {/* Floating Compose Button */}
-      {!isSettings && !detailOpen && (
+      {!isSettings && (!detailOpen || selectedId === null) && (
         <button
           type="button"
           onClick={() => openCompose()}

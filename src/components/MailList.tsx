@@ -1,4 +1,6 @@
 import { AlertTriangle, CheckSquare, ListFilter, Paperclip, Star } from "lucide-react";
+import { useMemo } from "react";
+import { isTauriRuntime } from "@/services/ipc";
 import { useMailStore } from "@/store/useMailStore";
 import type { FolderId, MailFilter, MailThread } from "@/types/mail";
 
@@ -26,25 +28,27 @@ export function useFilteredEmails(): MailThread[] {
   const filter = useMailStore((s) => s.filter);
   const searchQuery = useMailStore((s) => s.searchQuery);
 
-  const q = searchQuery.trim().toLowerCase();
-  return emails.filter((e) => {
-    if (folder === "starred") {
-      if (!e.starred || e.folder === "trash") return false;
-    } else if (e.folder !== folder) {
-      return false;
-    }
-    if (accountId !== "all" && e.accountId !== accountId) return false;
-    if (filter === "unread" && !e.unread) return false;
-    if (filter === "otp" && !e.otp) return false;
-    if (filter === "attachment" && e.attachments.length === 0) return false;
-    if (q) {
-      const hay = `${e.sender} ${e.subject} ${e.snippet} ${e.otp ?? ""} ${e.messages
+  return useMemo(() => {
+    // Native pagination already searched the complete FTS index, including
+    // fields that are unavailable in the first-page summaries.
+    const q = isTauriRuntime() ? "" : searchQuery.trim().toLowerCase();
+    return emails.filter((e) => {
+      if (folder === "starred") {
+        if (!e.starred || e.folder === "trash") return false;
+      } else if (e.folder !== folder) {
+        return false;
+      }
+      if (accountId !== "all" && e.accountId !== accountId) return false;
+      if (filter === "unread" && !e.unread) return false;
+      if (filter === "otp" && !e.otp) return false;
+      if (filter === "attachment" && e.attachments.length === 0) return false;
+      if (!q) return true;
+      const hay = `${e.sender} ${e.senderEmail} ${e.subject} ${e.snippet} ${e.otp ?? ""} ${e.messages
         .map((m) => m.body)
         .join(" ")}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
+      return hay.includes(q);
+    });
+  }, [accountId, emails, filter, folder, searchQuery]);
 }
 
 export function MailList() {

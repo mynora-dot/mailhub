@@ -7,10 +7,11 @@ use crate::model::{
     PagedMessages, SidebarCounts,
 };
 use crate::parse::{self, Body};
+use crate::rules::{self, RuleSet};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::types::{Type, Value};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,10 +25,23 @@ pub fn now() -> i64 {
         .as_secs() as i64
 }
 
-const EFFECTIVE_FOLDER: &str = "CASE WHEN m.snoozed_until > unixepoch() THEN 'snoozed'
-    WHEN m.local_archive THEN 'archive' ELSE coalesce(m.local_role, f.role, 'custom') END";
-const STARRED: &str = "m.starred AND coalesce(m.local_role,f.role,'custom') <> 'trash'";
-const MESSAGE_SOURCE: &str = " FROM messages m LEFT JOIN folders f ON f.id=m.folder_id";
+const EFFECTIVE_FOLDER: &str =
+    "CASE WHEN m.snoozed_until > unixepoch() THEN 'snoozed' ELSE m.base_role END";
+const STARRED: &str = "m.starred=1 AND coalesce(m.local_role,m.remote_role)<>'trash'";
+const SIDEBAR_SQL: &str = "
+    SELECT a.id, counts.role, counts.total, counts.unread, counts.starred, counts.unread_starred,
+           counts.next_snooze
+    FROM accounts a LEFT JOIN (
+        SELECT m.account_id, CASE WHEN m.snoozed_until > unixepoch() THEN 'snoozed'
+                   WHEN m.local_archive THEN 'archive' ELSE coalesce(m.local_role,m.remote_role)
+               END AS role,
+               count(*) AS total, sum(m.unread) AS unread,
+               sum(m.starred=1 AND coalesce(m.local_role,m.remote_role)<>'trash') AS starred,
+               sum(m.unread AND m.starred=1 AND coalesce(m.local_role,m.remote_role)<>'trash')
+                   AS unread_starred,
+               min(CASE WHEN m.snoozed_until > unixepoch() THEN m.snoozed_until END) AS next_snooze
+        FROM messages m INDEXED BY messages_sidebar GROUP BY m.account_id, 2
+    ) counts ON counts.account_id=a.id";
 const SIDEBAR_ROLES: &[&str] = &[
     "inbox", "starred", "snoozed", "sent", "drafts", "archive", "trash", "junk", "custom",
 ];
@@ -61,6 +75,13 @@ pub struct CachedRemote {
     pub id: i64,
     pub wire_size: u32,
     pub body_cached: bool,
+}
+
+pub struct IngestedHeader {
+    pub cached: CachedRemote,
+    pub is_new: bool,
+    #[cfg(any(desktop, test))]
+    pub mute_notification: bool,
 }
 
 fn decode_json<T: serde::de::DeserializeOwned>(value: &str, i: usize) -> rusqlite::Result<T> {
@@ -130,18 +151,28 @@ fn message_filter(
     folder: Option<&str>,
     query: &str,
 ) -> (String, Vec<Value>) {
-    let mut sql = format!("{MESSAGE_SOURCE} WHERE 1=1");
+    let mut sql = if folder == Some("snoozed") {
+        // A date-ordered table scan can otherwise inspect the entire mailbox
+        // before finding the first snoozed message.
+        " FROM messages m INDEXED BY messages_by_snooze WHERE 1=1".to_owned()
+    } else {
+        " FROM messages m WHERE 1=1".to_owned()
+    };
     let mut args = Vec::<Value>::new();
     if let Some(account_id) = account_id {
         sql.push_str(" AND m.account_id=?");
         args.push(account_id.to_owned().into());
     }
     if let Some(folder) = folder {
-        if folder == "starred" {
-            sql.push_str(&format!(" AND ({STARRED})"));
-        } else {
-            sql.push_str(&format!(" AND ({EFFECTIVE_FOLDER})=?"));
-            args.push(folder.to_owned().into());
+        match folder {
+            "starred" => sql.push_str(&format!(" AND ({STARRED})")),
+            "snoozed" => sql.push_str(" AND m.snoozed_until > unixepoch()"),
+            folder => {
+                sql.push_str(
+                    " AND m.base_role=? AND (m.snoozed_until IS NULL OR m.snoozed_until <= unixepoch())",
+                );
+                args.push(folder.to_owned().into());
+            }
         }
     }
     let query: String = query.trim().chars().take(256).collect();
@@ -158,6 +189,13 @@ fn message_filter(
     (sql, args)
 }
 
+fn message_items_sql(filter: &str) -> String {
+    format!(
+        "SELECT m.id,m.account_id,{EFFECTIVE_FOLDER},{SUMMARY_FIELDS}{filter}
+         ORDER BY m.sent_at DESC,m.id DESC LIMIT ? OFFSET ?"
+    )
+}
+
 fn message_items(
     connection: &Connection,
     filter: &str,
@@ -165,15 +203,11 @@ fn message_items(
     limit: u32,
     offset: u32,
 ) -> Result<Vec<MessageSummary>> {
-    let sql = format!(
-        "SELECT m.id,m.account_id,{EFFECTIVE_FOLDER},{SUMMARY_FIELDS}{filter}
-         ORDER BY m.sent_at DESC,m.id DESC LIMIT ? OFFSET ?"
-    );
     args.extend([
         i64::from(limit.clamp(1, 1000)).into(),
         i64::from(offset).into(),
     ]);
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&message_items_sql(filter))?;
     let rows = statement.query_map(params_from_iter(args), summary)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -203,14 +237,17 @@ impl Database {
                      PRAGMA user_version = 3;",
                 )?;
             }
-            3 => (),
+            3 | 4 => (),
             _ => return Err(Error::invalid("邮件数据库来自较新版本，请升级 MailHub")),
+        }
+        if version < 4 {
+            tx.execute_batch(include_str!("migration_04.sql"))?;
         }
         tx.commit()?;
         Ok(Self(Mutex::new(connection)))
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
         self.0
             .lock()
             .map_err(|_| Error::invalid("本地数据库暂不可用"))
@@ -450,7 +487,11 @@ impl Database {
         let mut connection = self.lock()?;
         let tx = connection.transaction()?;
         {
-            let mut query = tx.prepare("UPDATE messages SET unread=?3,starred=?4 WHERE folder_id=?1 AND uid=?2 AND (unread<>?3 OR starred<>?4)")?;
+            let mut query = tx.prepare(
+                "UPDATE messages SET unread=?3 AND NOT rule_read,starred=?4 OR rule_star
+                 WHERE folder_id=?1 AND uid=?2
+                   AND (unread<>(?3 AND NOT rule_read) OR starred<>(?4 OR rule_star))",
+            )?;
             for (uid, unread, starred) in flags {
                 query.execute(params![folder_id, uid, unread, starred])?;
             }
@@ -463,9 +504,12 @@ impl Database {
         &self,
         folder: &Folder,
         rows: &[RemoteHeader],
-    ) -> Result<Vec<CachedRemote>> {
+    ) -> Result<Vec<IngestedHeader>> {
         let mut connection = self.lock()?;
         let tx = connection.transaction()?;
+        let rules = rules::is_received(&folder.role)
+            .then(|| RuleSet::load(&tx, Some(&folder.account_id)))
+            .transpose()?;
         let mut inserted = Vec::new();
         for row in rows {
             let header = &row.header;
@@ -476,9 +520,21 @@ impl Database {
             } else {
                 None
             };
+            #[cfg(any(desktop, test))]
+            let mut mute_notification = false;
             let id = if let Some(id) = pending_id {
-                tx.execute("UPDATE messages SET folder_id=?2,local_role=NULL,uid=?3,wire_size=?4,unread=?5,starred=?6 WHERE id=?1",
-                    params![id, folder.id, row.uid, row.wire_size, row.unread, row.starred])?;
+                tx.execute(
+                    "UPDATE messages SET folder_id=?2,local_role=NULL,uid=?3,wire_size=?4,
+                            unread=?5 AND NOT rule_read,starred=?6 OR rule_star WHERE id=?1",
+                    params![
+                        id,
+                        folder.id,
+                        row.uid,
+                        row.wire_size,
+                        row.unread,
+                        row.starred
+                    ],
+                )?;
                 id
             } else {
                 let thread_key = thread_key(&tx, &folder.account_id, header)?;
@@ -491,17 +547,35 @@ impl Database {
                             header.raw_headers, parse::extract_otp(&header.subject)])?;
                 let id = tx.last_insert_rowid();
                 merge_descendants(&tx, &folder.account_id, header, &thread_key)?;
+                if let Some(rules) = &rules {
+                    let actions = rules.for_message(
+                        &folder.account_id,
+                        &header.sender,
+                        &header.sender_email,
+                        &header.subject,
+                    );
+                    rules::apply(&tx, id, actions)?;
+                    #[cfg(any(desktop, test))]
+                    {
+                        mute_notification = actions.mute_notification;
+                    }
+                }
                 id
             };
             let body_cached =
                 tx.query_row("SELECT body_cached FROM messages WHERE id=?1", [id], |r| {
                     r.get(0)
                 })?;
-            inserted.push(CachedRemote {
-                uid: row.uid,
-                id,
-                wire_size: row.wire_size,
-                body_cached,
+            inserted.push(IngestedHeader {
+                cached: CachedRemote {
+                    uid: row.uid,
+                    id,
+                    wire_size: row.wire_size,
+                    body_cached,
+                },
+                is_new: pending_id.is_none(),
+                #[cfg(any(desktop, test))]
+                mute_notification,
             });
         }
         tx.commit()?;
@@ -558,15 +632,7 @@ impl Database {
 
     pub fn sidebar_counts(&self) -> Result<SidebarCounts> {
         let connection = self.lock()?;
-        let mut statement = connection.prepare(&format!(
-            "SELECT a.id, counts.role, counts.total, counts.unread, counts.starred, counts.unread_starred
-             FROM accounts a LEFT JOIN (
-                SELECT m.account_id, {EFFECTIVE_FOLDER} AS role, count(*) AS total,
-                       sum(m.unread) AS unread, sum({STARRED}) AS starred,
-                       sum(m.unread AND ({STARRED})) AS unread_starred
-                       {MESSAGE_SOURCE} GROUP BY m.account_id, 2
-             ) counts ON counts.account_id=a.id"
-        ))?;
+        let mut statement = connection.prepare_cached(SIDEBAR_SQL)?;
         let mut counts = SidebarCounts {
             folders: SIDEBAR_ROLES
                 .iter()
@@ -574,6 +640,7 @@ impl Database {
                 .collect(),
             account_unread: Default::default(),
             unread_total: 0,
+            next_snooze_at: None,
         };
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
@@ -581,6 +648,13 @@ impl Database {
             if let Some(role) = row.get::<_, Option<String>>(1)? {
                 let unread = row.get::<_, u64>(3)?;
                 counts.unread_total += unread;
+                if let Some(next) = row.get::<_, Option<i64>>(6)? {
+                    counts.next_snooze_at = Some(
+                        counts
+                            .next_snooze_at
+                            .map_or(next, |current| current.min(next)),
+                    );
+                }
                 if role == "inbox" {
                     *inbox_unread += unread;
                 }
@@ -593,6 +667,19 @@ impl Database {
             }
         }
         Ok(counts)
+    }
+
+    pub fn unread_ids_by_account(&self) -> Result<BTreeMap<String, Vec<i64>>> {
+        let db = self.lock()?;
+        let mut statement =
+            db.prepare_cached("SELECT account_id,id FROM messages WHERE unread=1")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut by_account = BTreeMap::<String, Vec<i64>>::new();
+        for row in rows {
+            let (account, id) = row?;
+            by_account.entry(account).or_default().push(id);
+        }
+        Ok(by_account)
     }
 
     #[cfg(desktop)]
@@ -618,8 +705,8 @@ impl Database {
 
     pub fn related(&self, message: &MessageSummary) -> Result<Vec<MessageSummary>> {
         let connection = self.lock()?;
-        let mut statement = connection.prepare(&format!("SELECT m.id,m.account_id,{EFFECTIVE_FOLDER},{SUMMARY_FIELDS} FROM messages m LEFT JOIN folders f ON f.id=m.folder_id
-            WHERE m.account_id=?1 AND m.thread_key=?2 AND m.id<>?3 AND coalesce(m.local_role,f.role,'custom') NOT IN ('trash','drafts','junk')
+        let mut statement = connection.prepare(&format!("SELECT m.id,m.account_id,{EFFECTIVE_FOLDER},{SUMMARY_FIELDS} FROM messages m
+            WHERE m.account_id=?1 AND m.thread_key=?2 AND m.id<>?3 AND coalesce(m.local_role,m.remote_role) NOT IN ('trash','drafts','junk')
             AND (m.message_id IS NULL OR m.message_id IS NOT ?4)
             ORDER BY m.sent_at DESC,m.id DESC LIMIT 30"))?;
         let rows = statement.query_map(
@@ -661,7 +748,7 @@ impl Database {
         let connection = self.lock()?;
         let query = format!("SELECT m.id,m.account_id,{EFFECTIVE_FOLDER},{SUMMARY_FIELDS},m.text_body,m.raw_headers,
                             CASE WHEN ?2 THEN coalesce(m.html_with_images,m.html_body) ELSE m.html_body END
-                            FROM messages m LEFT JOIN folders f ON f.id=m.folder_id WHERE m.id=?1");
+                            FROM messages m WHERE m.id=?1");
         let (summary, text, raw_headers, html) = connection
             .query_row(&query, params![id, allow_remote_images], |row| {
                 Ok((summary(row)?, row.get(20)?, row.get(21)?, row.get(22)?))
@@ -705,27 +792,37 @@ impl Database {
     }
 
     pub fn set_flag(&self, id: i64, unread: Option<bool>, starred: Option<bool>) -> Result<()> {
-        if self.lock()?.execute("UPDATE messages SET unread=coalesce(?2,unread),starred=coalesce(?3,starred) WHERE id=?1", params![id, unread, starred])? == 0 {
+        if self.lock()?.execute(
+            "UPDATE messages SET unread=coalesce(?2,unread),starred=coalesce(?3,starred),
+                rule_read=CASE WHEN ?2 IS NULL THEN rule_read ELSE 0 END,
+                rule_star=CASE WHEN ?3 IS NULL THEN rule_star ELSE 0 END WHERE id=?1",
+            params![id, unread, starred],
+        )? == 0
+        {
             return Err(Error::invalid("找不到此邮件，请刷新列表"));
         }
         Ok(())
     }
 
     pub fn snooze(&self, id: i64, until: Option<i64>) -> Result<()> {
-        self.location(id)?;
-        self.lock()?.execute(
+        if self.lock()?.execute(
             "UPDATE messages SET snoozed_until=?2 WHERE id=?1",
             params![id, until],
-        )?;
+        )? == 0
+        {
+            return Err(Error::invalid("找不到此邮件，请刷新列表"));
+        }
         Ok(())
     }
 
     pub fn archive(&self, id: i64, enabled: bool) -> Result<()> {
-        self.location(id)?;
-        self.lock()?.execute(
+        if self.lock()?.execute(
             "UPDATE messages SET local_archive=?2,snoozed_until=NULL WHERE id=?1",
             params![id, enabled],
-        )?;
+        )? == 0
+        {
+            return Err(Error::invalid("找不到此邮件，请刷新列表"));
+        }
         Ok(())
     }
 
@@ -974,7 +1071,7 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
             .unwrap();
-        let id = rows[0].id;
+        let id = rows[0].cached.id;
         db.store_body(
             id,
             &Body {
@@ -992,7 +1089,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             db.related(&db.body(id, false).unwrap().summary).unwrap()[0].id,
-            rows[1].id
+            rows[1].cached.id
         );
         assert_eq!(
             db.search("项目预算", Some("account"), Some("inbox"), 50, 0)
@@ -1231,11 +1328,14 @@ mod tests {
     fn existing_database_keeps_settings_and_gets_partial_preferences() {
         let connection = Connection::open_in_memory().unwrap();
         connection
+            .execute_batch(include_str!("schema.sql"))
+            .unwrap();
+        connection
             .execute_batch(
-                "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             INSERT INTO settings VALUES ('proxy_url', 'system');
-             CREATE TABLE attachments (id INTEGER);
-             CREATE TABLE messages (unread INTEGER);
+                "INSERT INTO settings VALUES ('proxy_url', 'system');
+             DROP TABLE app_settings;
+             ALTER TABLE attachments DROP COLUMN content_id;
+             DROP INDEX unread_messages;
              PRAGMA user_version=2;",
             )
             .unwrap();
@@ -1256,5 +1356,286 @@ mod tests {
         assert!(updated.close_to_tray);
         assert!(!updated.notifications_enabled);
         assert_eq!(db.app_preferences().unwrap(), updated);
+    }
+
+    #[test]
+    fn upgrade_from_version_three_preserves_folders_fts_and_body() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(include_str!("schema.sql"))
+            .unwrap();
+        let account = account();
+        connection
+            .execute(
+                "INSERT INTO accounts VALUES (?1,?2,?3)",
+                params![
+                    account.id,
+                    account.email,
+                    serde_json::to_string(&account).unwrap()
+                ],
+            )
+            .unwrap();
+        connection.execute_batch(
+            "INSERT INTO folders (id,account_id,path,name,role) VALUES (1,'account','INBOX','收件箱','inbox');
+             INSERT INTO messages (account_id,folder_id,uid,thread_key,sender,sender_email,subject,
+                                   sent_at,unread,text_body)
+             VALUES ('account',1,25,'t','Alice','alice@example.test','历史邮件',10,1,'旧版本内容');",
+        ).unwrap();
+        let db = Database::initialize(connection).unwrap();
+        assert_eq!(
+            db.search("旧版本", None, Some("inbox"), 5, 0).unwrap()[0].id,
+            1
+        );
+        assert_eq!(db.body(1, false).unwrap().text, "旧版本内容");
+        assert!(db.list_rules().unwrap().is_empty());
+        let folder = db
+            .reconcile_folders(
+                "account",
+                &[("INBOX".into(), "归档".into(), "archive".into())],
+            )
+            .unwrap()
+            .remove(0);
+        assert_eq!(folder.id, 1);
+        assert_eq!(db.list(None, Some("archive"), 5, 0).unwrap()[0].id, 1);
+    }
+
+    #[test]
+    fn rule_crud_and_ingest_respect_account_keywords_mute_and_manual_flags() {
+        use serde_json::{json, Value};
+        let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let mut account = account();
+        db.save_account(&account).unwrap();
+        let inbox = [("INBOX".into(), "收件箱".into(), "inbox".into())];
+        let folder = db.reconcile_folders("account", &inbox).unwrap().remove(0);
+        account.id = "other".into();
+        account.email = "other@example.test".into();
+        db.save_account(&account).unwrap();
+        let other = db.reconcile_folders("other", &inbox).unwrap().remove(0);
+        let save = |request: Value| db.save_rule(serde_json::from_value(request).unwrap());
+        assert!(save(json!({"name": "no actions", "actions": {}})).is_err());
+        assert!(save(json!({
+            "name": "missing account", "accountId": "missing", "actions": {"star": true}
+        }))
+        .is_err());
+        let rule = save(json!({
+            "name": "  报表归档  ", "accountId": "account",
+            "senderContains": " ALICE@EXAMPLE.test ", "subjectContains": "每日报表",
+            "actions": {"markRead": true, "muteNotification": true}
+        }))
+        .unwrap();
+        assert_eq!(rule.spec.name, "报表归档");
+        save(json!({
+            "name": "运营邮件", "senderContains": "运营中心",
+            "actions": {"star": true, "archive": true}
+        }))
+        .unwrap();
+        save(json!({
+            "name": "停用的规则", "enabled": false, "actions": {"markRead": true}
+        }))
+        .unwrap();
+        assert_eq!(db.list_rules().unwrap().len(), 3);
+
+        let row = |uid, sender: &str, subject: &str| RemoteHeader {
+            uid,
+            wire_size: 42,
+            unread: true,
+            starred: false,
+            header: MessageHeader {
+                subject: subject.into(),
+                sender: sender.into(),
+                sender_email: "alice@example.test".into(),
+                ..parse::parse_header(b"", 20)
+            },
+        };
+        let rows = db
+            .add_remote_headers(
+                &folder,
+                &[
+                    row(11, "运营中心", "每日报表（中国）"),
+                    row(12, "Alice", "项目立项"),
+                ],
+            )
+            .unwrap();
+        let muted = rows[0].cached.id;
+        let audible = rows[1].cached.id;
+        assert!(rows[0].mute_notification && !rows[1].mute_notification);
+        let flags = db.body(muted, false).unwrap().summary;
+        assert_eq!(flags.folder, "archive");
+        assert!(!flags.unread && flags.starred);
+        assert!(db.body(audible, false).unwrap().summary.unread);
+        let other_rows = db
+            .add_remote_headers(&other, &[row(11, "Alice", "每日报表")])
+            .unwrap();
+        assert!(!other_rows[0].mute_notification);
+        assert!(
+            db.body(other_rows[0].cached.id, false)
+                .unwrap()
+                .summary
+                .unread
+        );
+
+        db.update_remote_flags(folder.id, &[(11, true, false)])
+            .unwrap();
+        let flags = db.body(muted, false).unwrap().summary;
+        assert!(!flags.unread && flags.starred);
+        db.set_flag(muted, Some(true), Some(false)).unwrap();
+        db.update_remote_flags(folder.id, &[(11, true, false)])
+            .unwrap();
+        let flags = db.body(muted, false).unwrap().summary;
+        assert!(flags.unread && !flags.starred);
+
+        assert_eq!(
+            db.apply_rules_now(Some("account")).unwrap(),
+            rules::ApplyResult {
+                matched: 1,
+                changed: 1
+            }
+        );
+        assert_eq!(
+            db.apply_rules_now(Some("account")).unwrap(),
+            rules::ApplyResult {
+                matched: 1,
+                changed: 0
+            }
+        );
+        save(json!({
+            "id": rule.id, "name": "报表归档", "enabled": false,
+            "actions": {"muteNotification": true}
+        }))
+        .unwrap();
+        assert!(!db.list_rules().unwrap()[0].spec.enabled);
+        db.delete_rule(rule.id).unwrap();
+        assert!(db.delete_rule(rule.id).is_err());
+        assert_eq!(db.list_rules().unwrap().len(), 2);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn tray_and_sidebar_use_committed_unread_after_flags_and_moves() {
+        let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        db.save_account(&account()).unwrap();
+        db.lock().unwrap().execute_batch(
+            "INSERT INTO messages(account_id,local_role,thread_key,sender,sender_email,subject,sent_at,unread)
+                VALUES ('account','inbox','t','A','a@example.test','一',10,1),
+                       ('account','inbox','t','A','a@example.test','二',20,1),
+                       ('account','inbox','t','A','a@example.test','三',30,1);",
+        ).unwrap();
+        let check = |all, inbox| {
+            let counts = db.sidebar_counts().unwrap();
+            assert_eq!(counts.unread_total, all);
+            assert_eq!(counts.folders["inbox"].unread, inbox);
+            assert_eq!(counts.account_unread["account"], inbox);
+            assert_eq!(
+                crate::tray::unread_text(&db).unwrap(),
+                format!("MailHub · {all} 封未读")
+            );
+        };
+        check(3, 3);
+        db.set_flag(1, Some(false), None).unwrap();
+        check(2, 2);
+        db.set_flag(2, None, Some(true)).unwrap();
+        assert_eq!(db.sidebar_counts().unwrap().folders["starred"].unread, 1);
+        check(2, 2);
+        let snooze = now() + 120;
+        db.snooze(2, Some(snooze)).unwrap();
+        assert_eq!(db.sidebar_counts().unwrap().next_snooze_at, Some(snooze));
+        check(2, 1);
+        db.archive(3, true).unwrap();
+        check(2, 0);
+        db.move_local(2, "trash").unwrap();
+        let counts = db.sidebar_counts().unwrap();
+        assert_eq!(counts.next_snooze_at, None);
+        assert_eq!(counts.folders["starred"].total, 0);
+        check(2, 0);
+        db.set_flag(2, Some(false), None).unwrap();
+        db.set_flag(3, Some(false), None).unwrap();
+        check(0, 0);
+    }
+
+    #[test]
+    fn twelve_thousand_messages_page_stably_and_use_indexes() {
+        let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let mut other = account();
+        db.save_account(&other).unwrap();
+        other.id = "other".into();
+        other.email = "other@example.test".into();
+        db.save_account(&other).unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "WITH RECURSIVE dataset(n) AS (
+                VALUES(1) UNION ALL SELECT n+1 FROM dataset WHERE n<12000
+             )
+             INSERT INTO messages(account_id,local_role,thread_key,sender,sender_email,subject,
+                                  sent_at,text_body,unread,starred)
+             SELECT CASE WHEN n%2=0 THEN 'account' ELSE 'other' END,
+                    CASE WHEN n%4=0 THEN 'archive' ELSE 'inbox' END,
+                    't','测试发件人','a@example.test',printf('编号 %d',n),n/5,
+                    CASE WHEN n%80=6 THEN '邮件中只有正文匹配门店预算' ELSE '日常邮件' END,
+                    n%3=0,n%11=0
+             FROM dataset;",
+            )
+            .unwrap();
+        let page_inbox = |offset| {
+            db.message_page(Some("account"), Some("inbox"), "", 100, offset)
+                .unwrap()
+        };
+        let first = page_inbox(0);
+        let second = page_inbox(100);
+        assert_eq!((first.total, second.total), (3000, 3000));
+        assert!(first.has_more && second.has_more);
+        for (index, row) in first.items.iter().chain(&second.items).enumerate() {
+            assert_eq!(row.id, 11998 - 4 * index as i64);
+        }
+        assert!(!page_inbox(2900).has_more);
+        let search = db
+            .message_page(Some("account"), Some("inbox"), "门店预算", 25, 25)
+            .unwrap();
+        assert_eq!(search.total, 150);
+        assert_eq!(search.items[0].id, 9926);
+        assert_eq!(search.items.len(), 25);
+        assert!(search.has_more);
+        let counts = db.sidebar_counts().unwrap();
+        assert_eq!(counts.unread_total, 4000);
+        assert_eq!(counts.account_unread["account"], 1000);
+        assert_eq!(counts.folders["inbox"].total, 9000);
+        assert_eq!(counts.folders["archive"].total, 3000);
+
+        let unread = db.unread_ids_by_account().unwrap();
+        assert_eq!(unread["account"].len(), 2000);
+        assert_eq!(unread["other"].len(), 2000);
+        assert!(unread["account"].contains(&6));
+        assert!(unread["other"].contains(&3));
+        assert!(!unread["other"].contains(&1));
+
+        let conn = db.lock().unwrap();
+        let explain = |sql: &str, args: Vec<rusqlite::types::Value>| {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(params_from_iter(args), |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n")
+        };
+        let page_plan = |account, folder, query| {
+            let (filter, mut args) = message_filter(account, folder, query);
+            args.extend([100.into(), 0.into()]);
+            explain(&message_items_sql(&filter), args)
+        };
+        let plan = page_plan(Some("account"), Some("inbox"), "");
+        assert!(plan.contains("messages_by_account_role_date"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE FOR ORDER BY"), "{plan}");
+        let plan = page_plan(None, Some("inbox"), "");
+        assert!(plan.contains("messages_by_role_date"), "{plan}");
+        let plan = page_plan(None, Some("snoozed"), "");
+        assert!(plan.contains("messages_by_snooze"), "{plan}");
+        let plan = page_plan(Some("account"), Some("inbox"), "门店预算");
+        assert!(plan.contains("message_fts VIRTUAL TABLE INDEX"), "{plan}");
+        let plan = explain(SIDEBAR_SQL, vec![]);
+        assert!(
+            plan.contains("USING COVERING INDEX messages_sidebar"),
+            "{plan}"
+        );
     }
 }

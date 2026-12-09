@@ -1,4 +1,4 @@
-use super::{emit_status, open_imap, publish_new_mail, HEADERS};
+use super::{emit_status, messages_changed, open_imap, publish_new_mail, NewMessages, HEADERS};
 use crate::{
     core::Core,
     error::{Error, Result},
@@ -90,7 +90,7 @@ pub struct MobileSyncResult {
 
 #[derive(Default)]
 struct Progress {
-    new_ids: Vec<i64>,
+    new_mail: NewMessages,
     processed: usize,
     has_more: bool,
 }
@@ -114,7 +114,8 @@ pub async fn run_incremental(app: &AppHandle, core: &Core, id: &str) -> Result<M
     let phase = match &result {
         Some(Err(Error::Auth(_))) => "auth_error",
         Some(Err(_)) => "error",
-        _ => "done",
+        Some(Ok(())) => "done",
+        None => "cancelled",
     };
     let status = match &result {
         Some(Err(Error::Auth(_))) => "auth_error",
@@ -131,8 +132,9 @@ pub async fn run_incremental(app: &AppHandle, core: &Core, id: &str) -> Result<M
             error.get_or_insert_with(|| db_error.to_string());
         }
     }
-    let new_messages = progress.new_ids.len();
-    publish_new_mail(app, core, id, progress.new_ids);
+    let new_messages = progress.new_mail.ids.len();
+    publish_new_mail(app, core, id, progress.new_mail);
+    messages_changed(app);
     emit_status(app, id, phase, None, 0, 0, new_messages, error.clone());
     Ok(MobileSyncResult {
         account_id: id.to_owned(),
@@ -170,9 +172,9 @@ async fn fetch_inbox(core: &Core, account: &Account, progress: &mut Progress) ->
             }
             let inserted = core.db.add_remote_headers(&folder, &headers)?;
             if folder.last_synced_uid.is_some() {
-                progress
-                    .new_ids
-                    .extend(inserted.iter().map(|message| message.id));
+                for message in &inserted {
+                    progress.new_mail.record(message);
+                }
             }
             progress.processed += inserted.len();
         }

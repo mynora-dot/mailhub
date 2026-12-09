@@ -15,14 +15,11 @@ export function Titlebar() {
   return (
     <header className="flex h-[46px] shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--bg-sidebar)] px-3.5 select-none">
       <div className="flex items-center gap-2.5 whitespace-nowrap font-bold text-[14px]">
-        <div
-          className="grid h-[26px] w-[26px] place-items-center rounded-[8px] text-[13px] font-extrabold text-white shadow-sm"
-          style={{
-            background: "linear-gradient(135deg, var(--accent), #6366f1)",
-          }}
-        >
-          M
-        </div>
+        <img
+          src="/logo.svg"
+          alt="MailHub"
+          className="h-[26px] w-[26px] shrink-0 rounded-[7px]"
+        />
         <span>MailHub</span>
         <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
           {isTauriRuntime() ? "Tauri Desktop" : "Web Preview"}

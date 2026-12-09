@@ -54,17 +54,17 @@ function escapeHtml(text: string): string {
 function hydrateCidImages(html: string, inlines: InlineAttachment[]): string {
   if (!inlines.length) return html;
   const doc = new DOMParser().parseFromString(html, "text/html");
-  const byCid = new Map(inlines.map((item) => [item.cid, item]));
+  const byCid = new Map(inlines.map((item) => [item.cid.toLowerCase(), item]));
   doc.querySelectorAll("img").forEach((img) => {
     const src = img.getAttribute("src") ?? "";
     const match = src.match(/^cid:(.+)$/i);
     const cid = match?.[1] ?? img.getAttribute("data-cid");
     if (!cid) return;
-    const found = byCid.get(cid);
+    const found = byCid.get(cid.toLowerCase());
     if (found) {
       const mime = found.mimeType || "image/png";
       img.setAttribute("src", `data:${mime};base64,${found.bytesBase64}`);
-      img.setAttribute("data-cid", cid);
+      img.setAttribute("data-cid", found.cid);
     }
   });
   return doc.body.innerHTML;
@@ -75,13 +75,15 @@ function serializeForMail(
   inlines: InlineAttachment[],
 ): { htmlBody: string; usedInlines: InlineAttachment[] } {
   const doc = new DOMParser().parseFromString(html, "text/html");
+  const byCid = new Map(inlines.map((item) => [item.cid.toLowerCase(), item]));
   const usedCids = new Set<string>();
   doc.querySelectorAll("img").forEach((img) => {
-    const cid = img.getAttribute("data-cid");
-    if (cid) {
-      img.setAttribute("src", `cid:${cid}`);
-      img.removeAttribute("data-cid");
-      usedCids.add(cid);
+    const cid = img.getAttribute("data-cid") ?? img.getAttribute("src")?.match(/^cid:(.+)$/i)?.[1];
+    const file = cid ? byCid.get(cid.toLowerCase()) : undefined;
+    img.removeAttribute("data-cid");
+    if (file) {
+      img.setAttribute("src", `cid:${file.cid}`);
+      usedCids.add(file.cid);
     }
   });
   return {
@@ -97,7 +99,8 @@ function readImageFile(file: File): Promise<InlineAttachment> {
     reader.onload = () => {
       const dataUrl = String(reader.result);
       const bytesBase64 = dataUrl.split(",", 2)[1] ?? "";
-      const cid = `img-${crypto.randomUUID().slice(0, 8)}@mailhub`;
+      const random = crypto.getRandomValues(new Uint8Array(16));
+      const cid = `img-${Array.from(random, (byte) => byte.toString(16).padStart(2, "0")).join("")}@mailhub`;
       resolve({
         cid,
         name: file.name || `screenshot-${Date.now()}.png`,
@@ -127,16 +130,20 @@ export function ComposeModal() {
   const [attachments, setAttachments] = useState<OutgoingAttachment[]>([]);
   const [inlineAttachments, setInlineAttachments] = useState<InlineAttachment[]>([]);
   const [reading, setReading] = useState(false);
+  const [insertingImages, setInsertingImages] = useState(false);
   const [polishing, setPolishing] = useState(false);
   const [dragging, setDragging] = useState(false);
 
   const fileInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const session = useRef(0);
+  const readingImage = useRef(false);
 
   const insertInlineImageFiles = async (files: File[]) => {
-    if (!files.length || !editor) return;
+    if (!files.length || !editor || readingImage.current) return;
     const version = session.current;
+    readingImage.current = true;
+    setInsertingImages(true);
     try {
       for (const file of files) {
         if (!file.type.startsWith("image/")) continue;
@@ -162,10 +169,17 @@ export function ComposeModal() {
       }
     } catch (error) {
       if (session.current === version) showToast(ipcError(error));
+    } finally {
+      if (session.current === version) {
+        readingImage.current = false;
+        setInsertingImages(false);
+      }
     }
   };
 
   const editor = useEditor({
+    // The lazy modal can render before React commits it. Create the editor at mount.
+    immediatelyRender: false,
     extensions: [
       StarterKit.configure({
         link: false,
@@ -212,9 +226,11 @@ export function ComposeModal() {
     const restoredInlines = init?.inlineAttachments ?? [];
     setInlineAttachments(restoredInlines);
     setReading(false);
+    setInsertingImages(false);
+    readingImage.current = false;
     setPolishing(false);
 
-    if (editor) {
+    if (editor && !editor.isDestroyed) {
       if (init?.htmlBody) {
         editor.commands.setContent(hydrateCidImages(init.htmlBody, restoredInlines));
       } else if (init?.body) {
@@ -232,7 +248,7 @@ export function ComposeModal() {
   if (!open) return null;
 
   const submit = (send: boolean) => {
-    if (reading || polishing || !editor) return;
+    if (reading || readingImage.current || polishing || !editor) return;
     if (send && !to.trim()) {
       showToast("请先填写收件人");
       return;
@@ -268,7 +284,7 @@ export function ComposeModal() {
     const version = session.current;
     setReading(true);
     try {
-      const added = await readAttachments(files, attachments);
+      const added = await readAttachments(files, [...attachments, ...inlineAttachments]);
       if (session.current === version) {
         setAttachments((previous) => [...previous, ...added]);
       }
@@ -512,6 +528,7 @@ export function ComposeModal() {
               <button
                 type="button"
                 title="插入内联图片（CID）"
+                disabled={insertingImages}
                 onClick={() => imageInput.current?.click()}
                 className="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
@@ -613,7 +630,7 @@ export function ComposeModal() {
           <div className="flex gap-2">
             <button
               type="button"
-              disabled={reading || polishing}
+              disabled={reading || insertingImages || polishing}
               onClick={() => submit(false)}
               className="cursor-pointer rounded-md border border-[var(--border)] bg-[var(--bg-panel)] px-3 py-1.5 text-[12px] hover:bg-[var(--bg-hover)] disabled:opacity-50"
             >
@@ -621,7 +638,7 @@ export function ComposeModal() {
             </button>
             <button
               type="button"
-              disabled={reading || polishing}
+              disabled={reading || insertingImages || polishing}
               onClick={() => submit(true)}
               className="cursor-pointer rounded-md bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-medium text-white hover:brightness-95 disabled:opacity-50"
             >

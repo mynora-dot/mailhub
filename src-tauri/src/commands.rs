@@ -5,7 +5,7 @@ use crate::{
     error::{Error, Result},
     imap,
     model::*,
-    oauth, proxy, smtp,
+    oauth, proxy, rules, smtp,
     store::{Secret, Slot},
     sync,
 };
@@ -328,7 +328,7 @@ pub async fn remove_account(app: AppHandle, core: AppCore<'_>, account_id: Strin
         core.db.remove_account(&account_id)
     }
     .await);
-    sync::refresh_unread(&app);
+    sync::messages_changed(&app);
     result
 }
 
@@ -437,6 +437,39 @@ pub fn get_sidebar_counts(core: AppCore<'_>) -> Ipc<SidebarCounts> {
 }
 
 #[tauri::command]
+pub fn list_rules(core: AppCore<'_>) -> Ipc<Vec<rules::MailRule>> {
+    ipc(core.db.list_rules())
+}
+
+#[tauri::command]
+pub fn save_rule(core: AppCore<'_>, req: rules::SaveRule) -> Ipc<rules::MailRule> {
+    ipc(core.db.save_rule(req))
+}
+
+#[tauri::command]
+pub fn delete_rule(core: AppCore<'_>, rule_id: i64) -> Ipc<()> {
+    ipc(core.db.delete_rule(rule_id))
+}
+
+#[tauri::command]
+pub async fn apply_rules_now(
+    app: AppHandle,
+    core: AppCore<'_>,
+    account_id: Option<String>,
+) -> Ipc<rules::ApplyResult> {
+    let core = core.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        ipc(core.db.apply_rules_now(account_id.as_deref()))
+    })
+    .await
+    .map_err(|_| "应用邮件规则的任务已中断".to_owned())??;
+    if result.changed > 0 {
+        sync::messages_changed(&app);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
 pub fn get_app_preferences(core: AppCore<'_>) -> Ipc<AppPreferences> {
     ipc(core.db.app_preferences())
 }
@@ -542,22 +575,36 @@ async fn set_flag(core: &Core, id: i64, starred: bool, value: bool) -> Result<()
 pub async fn mark_read(app: AppHandle, core: AppCore<'_>, message_id: i64, read: bool) -> Ipc<()> {
     let result = ipc(set_flag(&core, message_id, false, read).await);
     if result.is_ok() {
-        sync::refresh_unread(&app);
+        sync::messages_changed(&app);
     }
     result
 }
 
 #[tauri::command]
-pub async fn toggle_star(core: AppCore<'_>, message_id: i64, starred: bool) -> Ipc<()> {
-    ipc(set_flag(&core, message_id, true, starred).await)
+pub async fn toggle_star(
+    app: AppHandle,
+    core: AppCore<'_>,
+    message_id: i64,
+    starred: bool,
+) -> Ipc<()> {
+    ipc(set_flag(&core, message_id, true, starred).await)?;
+    sync::messages_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn snooze_message(core: AppCore<'_>, message_id: i64, until: Option<i64>) -> Ipc<()> {
+pub fn snooze_message(
+    app: AppHandle,
+    core: AppCore<'_>,
+    message_id: i64,
+    until: Option<i64>,
+) -> Ipc<()> {
     if until.is_some_and(|value| value <= db::now()) {
         return Err("稍后处理时间必须在将来".into());
     }
-    ipc(core.db.snooze(message_id, until))
+    ipc(core.db.snooze(message_id, until))?;
+    sync::messages_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -618,7 +665,8 @@ pub async fn move_message(
             })
     }
     .await);
-    sync::refresh_unread(&app);
+    // Re-read mailbox state even if a remote move succeeded but the local write failed.
+    sync::messages_changed(&app);
     result
 }
 
@@ -852,13 +900,24 @@ pub async fn mark_messages_read(
     core: AppCore<'_>,
     message_ids: Vec<i64>,
     read: bool,
+    all_unread: Option<bool>,
 ) -> Ipc<Vec<MarkFailure>> {
     use std::collections::{BTreeMap, BTreeSet};
     let result = ipc(async {
+        let all_unread = all_unread.unwrap_or_default();
+        if all_unread && (!read || !message_ids.is_empty()) {
+            return Err(Error::invalid(
+                "标记全部未读邮件时请传入空 ID 列表并设为已读",
+            ));
+        }
         if message_ids.len() > 2000 {
             return Err(Error::invalid("一次最多批量标记 2000 封邮件"));
         }
-        let mut by_account: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        let mut by_account = if all_unread {
+            core.db.unread_ids_by_account()?
+        } else {
+            BTreeMap::new()
+        };
         let mut failures = Vec::new();
         let fail = |id, error: &Error| MarkFailure {
             message_id: id,
@@ -968,7 +1027,7 @@ pub async fn mark_messages_read(
         Ok(failures)
     }
     .await);
-    sync::refresh_unread(&app);
+    sync::messages_changed(&app);
     result
 }
 

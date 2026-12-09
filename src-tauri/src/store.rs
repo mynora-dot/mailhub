@@ -17,9 +17,9 @@ pub enum Slot {
 impl Slot {
     fn service(self) -> &'static str {
         match self {
-            Self::Password => "com.mailhub.desktop.password",
-            Self::RefreshToken => "com.mailhub.desktop.oauth-refresh",
-            Self::AiApiKey => "com.mailhub.desktop.ai-api-key",
+            Self::Password => "top.mynora.mailhub.password",
+            Self::RefreshToken => "top.mynora.mailhub.oauth-refresh",
+            Self::AiApiKey => "top.mynora.mailhub.ai-api-key",
         }
     }
 }

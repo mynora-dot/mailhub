@@ -1,3 +1,4 @@
+-- Base schema for fresh databases. Database::initialize applies later migrations.
 CREATE TABLE accounts (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE COLLATE NOCASE,

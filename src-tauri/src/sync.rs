@@ -2,7 +2,7 @@
 
 use crate::{
     core::Core,
-    db::CachedRemote,
+    db::{CachedRemote, IngestedHeader},
     error::{Error, Result},
     imap,
     model::{Account, MessageBody, MessageThread, NewMailEvent, SyncResult, SyncStatus},
@@ -24,26 +24,47 @@ pub use mobile::{run_incremental, MobileSync, MobileSyncResult};
 
 pub const STATUS_EVENT: &str = "mailhub://sync-status";
 pub const NEW_MAIL_EVENT: &str = "mailhub://new-mail";
+pub const MESSAGES_CHANGED_EVENT: &str = "mailhub://messages-changed";
 const HEADERS: usize = 60;
 const WARM_BODY_BYTES: u32 = 768 * 1024;
 const BODY_CACHE_PER_SYNC: usize = 60;
 
-pub fn refresh_unread(_app: &AppHandle) {
+pub fn messages_changed(app: &AppHandle) {
     #[cfg(desktop)]
-    crate::tray::refresh(_app);
+    crate::tray::refresh(app);
+    let _ = app.emit(MESSAGES_CHANGED_EVENT, ());
 }
 
-fn publish_new_mail(app: &AppHandle, _core: &Core, account_id: &str, new_ids: Vec<i64>) {
-    if new_ids.is_empty() {
+#[derive(Default)]
+struct NewMessages {
+    ids: Vec<i64>,
+    #[cfg(any(desktop, test))]
+    audible_ids: Vec<i64>,
+}
+
+impl NewMessages {
+    fn record(&mut self, header: &IngestedHeader) {
+        if header.is_new {
+            self.ids.push(header.cached.id);
+            #[cfg(any(desktop, test))]
+            if !header.mute_notification {
+                self.audible_ids.push(header.cached.id);
+            }
+        }
+    }
+}
+
+fn publish_new_mail(app: &AppHandle, _core: &Core, account_id: &str, messages: NewMessages) {
+    if messages.ids.is_empty() {
         return;
     }
     #[cfg(desktop)]
-    crate::tray::notify_new_mail(app, _core, &new_ids);
+    crate::tray::notify_new_mail(app, _core, &messages.audible_ids);
     let _ = app.emit(
         NEW_MAIL_EVENT,
         NewMailEvent {
             account_id: account_id.to_owned(),
-            message_ids: new_ids,
+            message_ids: messages.ids,
         },
     );
 }
@@ -126,7 +147,7 @@ async fn sync_connection(
     app: &AppHandle,
     core: &Core,
     account: &Account,
-    new_ids: &mut Vec<i64>,
+    new_mail: &mut NewMessages,
     full: bool,
 ) -> Result<()> {
     let route = core.route(&account.config)?;
@@ -172,7 +193,7 @@ async fn sync_connection(
             Some(&folder.name),
             0,
             total,
-            new_ids.len(),
+            new_mail.ids.len(),
             None,
         );
         // Existing headers do not need to be re-downloaded to pick up server-side read/star changes.
@@ -185,11 +206,14 @@ async fn sync_connection(
         for batch in pending.chunks(HEADERS) {
             let headers = imap::fetch_headers(&mut session, batch).await?;
             for row in core.db.add_remote_headers(&folder, &headers)? {
-                if folder.role == "inbox" && folder.last_synced_uid.is_some_and(|uid| row.uid > uid)
+                if folder.role == "inbox"
+                    && folder
+                        .last_synced_uid
+                        .is_some_and(|uid| row.cached.uid > uid)
                 {
-                    new_ids.push(row.id);
+                    new_mail.record(&row);
                 }
-                cached.insert(row.uid, row);
+                cached.insert(row.cached.uid, row.cached);
             }
             processed += batch.len();
             emit_status(
@@ -199,7 +223,7 @@ async fn sync_connection(
                 Some(&folder.name),
                 processed,
                 total,
-                new_ids.len(),
+                new_mail.ids.len(),
                 None,
             );
             // Do not burst hundreds of FETCH requests into rate limited providers.
@@ -217,7 +241,7 @@ pub async fn run(app: &AppHandle, core: &Core, id: &str) -> SyncResult {
 }
 
 async fn run_mode(app: &AppHandle, core: &Core, id: &str, full: bool) -> SyncResult {
-    let mut new_ids = Vec::new();
+    let mut new_mail = NewMessages::default();
     let result = async {
         let email = core.db.account(id)?.email;
         let gate = core.gate(&email)?;
@@ -226,7 +250,7 @@ async fn run_mode(app: &AppHandle, core: &Core, id: &str, full: bool) -> SyncRes
         emit_status(app, id, "syncing", None, 0, 0, 0, None);
         let result = async {
             for delay in [1, 3, 0] {
-                match sync_connection(app, core, &account, &mut new_ids, full).await {
+                match sync_connection(app, core, &account, &mut new_mail, full).await {
                     Err(error) if delay > 0 && error.retryable() => {
                         emit_status(
                             app,
@@ -235,7 +259,7 @@ async fn run_mode(app: &AppHandle, core: &Core, id: &str, full: bool) -> SyncRes
                             None,
                             0,
                             0,
-                            new_ids.len(),
+                            new_mail.ids.len(),
                             Some(error.to_string()),
                         );
                         tokio::time::sleep(Duration::from_secs(delay)).await;
@@ -258,9 +282,9 @@ async fn run_mode(app: &AppHandle, core: &Core, id: &str, full: bool) -> SyncRes
         result
     }
     .await;
-    let new_messages = new_ids.len();
-    publish_new_mail(app, core, id, new_ids);
-    refresh_unread(app);
+    let new_messages = new_mail.ids.len();
+    publish_new_mail(app, core, id, new_mail);
+    messages_changed(app);
     let phase = match &result {
         Ok(_) => "done",
         Err(Error::Auth(_)) => "auth_error",
@@ -403,5 +427,33 @@ pub async fn background(app: AppHandle, core: Arc<Core>) {
             }
         }
         tokio::time::sleep(Duration::from_secs(12)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_mail_remains_in_the_event_but_not_in_the_system_notification() {
+        let header = |id, is_new, mute_notification| IngestedHeader {
+            cached: CachedRemote {
+                uid: id as u32,
+                id,
+                wire_size: 42,
+                body_cached: false,
+            },
+            is_new,
+            mute_notification,
+        };
+        let mut batch = NewMessages::default();
+        batch.record(&header(1, true, true));
+        assert_eq!(batch.ids, [1]);
+        assert!(batch.audible_ids.is_empty());
+        batch.record(&header(2, true, false));
+        batch.record(&header(3, false, false));
+        batch.record(&header(4, true, false));
+        assert_eq!(batch.ids, [1, 2, 4]);
+        assert_eq!(batch.audible_ids, [2, 4]);
     }
 }

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
+import { MailRulesPanel } from "@/components/modals/MailRulesPanel";
 import { AI_PRESETS, getAiConfig, ipcError, isTauriRuntime, saveAiConfig } from "@/services/ipc";
 import type { AiConfigView, AiProvider } from "@/services/ipc";
 import { useMailStore } from "@/store/useMailStore";
 
-type TabId = "appearance" | "accounts" | "privacy" | "ai";
+type TabId = "appearance" | "accounts" | "rules" | "privacy" | "ai";
 
 const ACCENTS = ["#2563eb", "#6366f1", "#16a34a", "#ea580c", "#e11d48"];
 const desktop = isTauriRuntime();
@@ -128,6 +129,7 @@ export function SettingsModal() {
               [
                 ["appearance", "🎨 外观与布局"],
                 ["accounts", "📬 账号与同步"],
+                ["rules", "⚡ 邮件规则"],
                 ["privacy", "🛡️ 隐私与代理"],
                 ["ai", "✨ AI 助手"],
               ] as [TabId, string][]
@@ -314,6 +316,8 @@ export function SettingsModal() {
                 ))}
               </div>
             )}
+
+            {tab === "rules" && <MailRulesPanel />}
 
             {tab === "privacy" && (
               <div className="flex flex-col gap-2">

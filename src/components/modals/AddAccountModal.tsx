@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { X } from "lucide-react";
-import { PROVIDER_PRESETS, detectLocalProvider } from "@/data/providers";
+import { ExternalLink, X } from "lucide-react";
+import { PROVIDER_PRESETS, detectLocalProvider, getAuthCodeGuide } from "@/data/providers";
 import { detectProviderIpc, ipcError, isTauriRuntime, testAccountConnectionIpc } from "@/services/ipc";
 import type { DetectedPreset } from "@/services/ipc";
 import { useMailStore } from "@/store/useMailStore";
@@ -71,9 +71,23 @@ export function AddAccountModal() {
   const custom = !form && (manual || preset.id === "custom");
   const config = account?.config ?? preset;
   const isOauth = !custom && config.authType === "oauth2";
+  const authGuide = !editing && !isOauth && !custom ? getAuthCodeGuide(email, preset.id) : null;
   const serverValue = (key: (typeof serverFields)[number][0]) => servers[key] ?? String(preset[key]);
   const requiresImapId = custom ? sendId ?? preset.requiresImapId : config.requiresImapId;
   const close = () => { if (!connecting) setModal("addAccount", false); };
+
+  const openGuideUrl = async (url: string) => {
+    if (isTauriRuntime()) {
+      try {
+        const { openUrl } = await import("@tauri-apps/plugin-opener");
+        await openUrl(url);
+        return;
+      } catch {
+        // Fallback to browser open
+      }
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  };
 
   const handlePickPreset = (p: ProviderPreset) => {
     setManual(p.id === "custom");
@@ -295,10 +309,35 @@ export function AddAccountModal() {
                 <input type="color" value={color} disabled={connecting} onChange={(e) => setColor(e.target.value)} />
               </label>
             ) : (
-              <div className="mt-1 text-[11.5px] text-[var(--text-muted)]">
-                💡 {custom ? "端口 143 / 25 / 587 使用 STARTTLS，其余端口使用 TLS。" : (reauth
-                  ? (isOauth ? "请在浏览器中选择上方账号并完成授权。" : "请填写新的客户端授权码或密码。")
-                  : preset.authGuide)}
+              <div className="mt-1.5 text-[11.5px] text-[var(--text-muted)]">
+                {authGuide ? (
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-[var(--text-secondary)]">
+                        📋 3 步获取客户端授权码（一次配置永久生效）：
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void openGuideUrl(authGuide.url)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:brightness-95"
+                      >
+                        <span>{authGuide.buttonLabel}</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                    </div>
+                    <ol className="list-decimal space-y-0.5 pl-4 text-[11.5px] text-[var(--text-secondary)]">
+                      {authGuide.steps.map((step, i) => (
+                        <li key={i}>{step}</li>
+                      ))}
+                    </ol>
+                  </div>
+                ) : (
+                  <div>
+                    💡 {custom ? "端口 143 / 25 / 587 使用 STARTTLS，其余端口使用 TLS。" : (reauth
+                      ? (isOauth ? "请在浏览器中选择上方账号并完成授权。" : "请填写新的客户端授权码或密码。")
+                      : preset.authGuide)}
+                  </div>
+                )}
               </div>
             )}
           </div>

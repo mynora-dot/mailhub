@@ -72,6 +72,7 @@ interface MailState {
   aiProvider: string;
   appPrefs: AppPreferences;
   sidebarCounts: SidebarCounts | null;
+  mobileSyncRunning: boolean;
   totalCount: number;
   hasMore: boolean;
   loadingMore: boolean;
@@ -143,6 +144,7 @@ interface MailState {
 }
 
 let toastTimer: number | undefined;
+const previewDrafts = new Map<number, ComposeInit>();
 const desktop = isTauriRuntime();
 
 export const useMailStore = create<MailState>((set, get) => ({
@@ -167,6 +169,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   aiProvider: AI_PRESETS.deepseek.label,
   appPrefs: { closeToTray: false, notificationsEnabled: true },
   sidebarCounts: null,
+  mobileSyncRunning: false,
   totalCount: desktop ? 0 : INITIAL_EMAILS.length,
   hasMore: false,
   loadingMore: false,
@@ -409,13 +412,20 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   cancelSync: () => set({ syncing: false }),
 
-  openCompose: (init) => set({ composeOpen: true, composeInit: init ?? null }),
+  openCompose: (init) => set({
+    composeOpen: true,
+    composeInit: init?.draftId != null ? { ...init, ...previewDrafts.get(init.draftId) } : init ?? null,
+  }),
   closeCompose: () => set({ composeOpen: false, composeInit: null }),
 
-  saveDraft: ({ fromId, to, subject, body, attachments, editingDraftId }) => {
+  saveDraft: ({ fromId, to, cc, bcc, subject, body, htmlBody, attachments, files, inlineAttachments, editingDraftId }) => {
     const acc = get().accounts.find((a) => a.id === fromId);
+    const id = editingDraftId ?? Date.now();
+    previewDrafts.set(id, {
+      draftId: id, fromId, to, cc, bcc, subject, body, htmlBody, files, inlineAttachments,
+    });
     const newDraft: MailThread = {
-      id: Date.now(),
+      id,
       accountId: fromId,
       folder: "drafts",
       sender: `草稿 · ${to || "未填收件人"}`,
@@ -451,6 +461,7 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   sendMail: ({ fromId, to, subject, body, attachments, editingDraftId }) => {
     const acc = get().accounts.find((a) => a.id === fromId);
+    if (editingDraftId != null) previewDrafts.delete(editingDraftId);
     const sentMail: MailThread = {
       id: Date.now(),
       accountId: fromId,
@@ -534,7 +545,7 @@ function attachmentLabel(meta: AttachmentMeta): string {
   return `附件 ${meta.index + 1} · ${meta.mimeType}`;
 }
 
-function displayMail(row: MessageSummary, body?: MessageThread, query = "", previous?: ReaderThread): ReaderThread {
+function displayMail(row: MessageSummary, body?: MessageThread, previous?: ReaderThread): ReaderThread {
   const selected = body?.selected;
   const messages = [...(body?.related ?? [])].reverse();
   if (selected) messages.push(selected);
@@ -547,11 +558,6 @@ function displayMail(row: MessageSummary, body?: MessageThread, query = "", prev
     collapsed: previous?.messages.length === messages.length
       ? previous.messages[index]?.collapsed : index < messages.length - 1,
   })) : [{ sender: row.sender, email: row.senderEmail, time: mailTime(row.date), body: row.snippet }];
-  const searchText = `${row.sender} ${row.subject} ${row.snippet} ${row.otp ?? ""} ${text.map((message) => message.body).join(" ")}`;
-  // MailList still applies its historical substring check. Keep matches found in the full body,
-  // sender address or attachment name visible even when those fields are not in its search text.
-  const snippet = query && !searchText.toLowerCase().includes(query.toLowerCase())
-    ? `匹配「${query}」${row.snippet ? ` · ${row.snippet}` : ""}` : row.snippet;
   const attachments = selected?.attachments.map((meta) => ({
     index: meta.index,
     name: meta.name,
@@ -562,7 +568,7 @@ function displayMail(row: MessageSummary, body?: MessageThread, query = "", prev
   return {
     id: row.id, accountId: row.accountId, folder: row.folder as FolderId,
     sender: row.sender || row.senderEmail, senderEmail: row.senderEmail,
-    subject: row.subject, snippet, time: mailTime(row.date), unread: row.unread, starred: row.starred,
+    subject: row.subject, snippet: row.snippet, time: mailTime(row.date), unread: row.unread, starred: row.starred,
     otp: row.otp, snoozedUntil: row.snoozedUntil && row.snoozedUntil * 1000 > Date.now()
       ? dateAndTime.format(new Date(row.snoozedUntil * 1000)) : null,
     aiSummary: row.snippet, messages: text, attachments,
@@ -571,12 +577,18 @@ function displayMail(row: MessageSummary, body?: MessageThread, query = "", prev
 
 function desktopActions(set: (state: Partial<MailState>) => void, get: () => MailState): Partial<MailState> {
   const cache = new Map<number, MessageThread>();
+  const loadingBodies = new Map<number, Promise<MessageThread>>();
   const activeSync = new Set<string>();
+  const nativeMobile = isMobilePlatform();
   const unlisten: (() => void)[] = [];
   let disposed = false;
   let manualSync = false;
+  let mobileRun: { activeId: string | null; cancelled: boolean } | null = null;
   let listVersion = 0;
+  let readyVersion = -1;
   let listTimer: number | undefined;
+  let countsVersion = 0;
+  let countsTimer: number | undefined;
   let composeVersion = 0;
   let composeBusy = false;
   let imageRequest: { id: number } | null = null;
@@ -586,6 +598,12 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
   let snoozeTimer: number | undefined;
 
   const errorToast = (error: unknown) => get().showToast(ipcError(error));
+  let committedPreferences: AppPreferences = { closeToTray: false, notificationsEnabled: true };
+  let preferencesVersion = 0;
+  let preferencesWrite: Promise<void> = Promise.resolve().then(getAppPreferences).then((prefs) => {
+    committedPreferences = prefs;
+    if (!disposed && preferencesVersion === 0) set({ appPrefs: prefs });
+  }).catch(errorToast);
 
   function applyAccount(account: ConnectedAccount) {
     const accounts = get().accounts;
@@ -593,55 +611,76 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
       ? accounts.map((item) => item.id === account.id ? account : item) : [...accounts, account] });
   }
 
-  function scheduleRefresh(delay = 120) {
+  function scheduleList(delay: number, reset = false) {
+    const version = ++listVersion;
     window.clearTimeout(listTimer);
-    listTimer = window.setTimeout(() => { void refresh().catch(errorToast); }, delay);
+    if (reset) {
+      loadedOffset = 0;
+      set({ emails: [], totalCount: 0, hasMore: false, loadingMore: false });
+    } else if (get().loadingMore) {
+      set({ loadingMore: false });
+    }
+    listTimer = window.setTimeout(() => {
+      void refresh(version).catch((error) => {
+        if (!disposed && version === listVersion) errorToast(error);
+      });
+    }, delay);
+  }
+
+  function scheduleRefresh(delay = 120) {
+    scheduleList(delay);
+    const version = ++countsVersion;
+    window.clearTimeout(countsTimer);
+    countsTimer = window.setTimeout(() => {
+      void getSidebarCounts().then((counts) => {
+        if (disposed || version !== countsVersion) return;
+        set({ sidebarCounts: counts });
+        window.clearTimeout(snoozeTimer);
+        if (counts.nextSnoozeAt != null) {
+          const timeout = Math.max(0, counts.nextSnoozeAt * 1000 - Date.now() + 100);
+          snoozeTimer = window.setTimeout(() => scheduleRefresh(0), Math.min(2_147_000_000, timeout));
+        }
+      }).catch((error) => {
+        if (!disposed && version === countsVersion) errorToast(error);
+      });
+    }, Math.min(delay, 40));
   }
 
   const PAGE_SIZE = 100;
   let loadedOffset = 0;
 
-  async function refresh() {
-    const version = ++listVersion;
+  async function refresh(version: number) {
     const state = get();
     const query = state.searchQuery.trim();
     const accountId = state.accountId === "all" ? null : state.accountId;
     const { folder } = state;
-    const [paged, counts] = await Promise.all([
-      query
-        ? searchEmailsPaged({ query, accountId, folder, limit: PAGE_SIZE, offset: 0 })
-        : listMessagesPaged({ accountId, folder, limit: PAGE_SIZE, offset: 0 }),
-      getSidebarCounts().catch(() => null),
-    ]);
+    const limit = Math.max(PAGE_SIZE, Math.min(loadedOffset, 1000));
+    const paged = await (query
+      ? searchEmailsPaged({ query, accountId, folder, limit, offset: 0 })
+      : listMessagesPaged({ accountId, folder, limit, offset: 0 }));
     const rows = paged.items;
     const current = get();
     if (disposed || version !== listVersion || current.accountId !== state.accountId ||
         current.folder !== folder || current.searchQuery !== state.searchQuery) return;
     loadedOffset = rows.length;
+    readyVersion = version;
     const previous = new Map(current.emails.map((mail) => [mail.id, mail]));
-    const emails = rows.map((row) => displayMail(row, cache.get(row.id), query, previous.get(row.id)));
+    const emails = rows.map((row) => displayMail(row, cache.get(row.id), previous.get(row.id)));
     const nextPatch: Partial<MailState> = {
       emails,
       totalCount: paged.total,
       hasMore: paged.hasMore,
       loadingMore: false,
-      ...(counts ? { sidebarCounts: counts } : {}),
     };
-    if (!query && current.selectedId && !rows.some((row) => row.id === current.selectedId)) {
+    if (current.selectedId !== null && !rows.some((row) => row.id === current.selectedId)) {
       nextPatch.selectedId = null;
     }
     set(nextPatch);
-    const deadlines = rows.map((row) => row.snoozedUntil).filter((until): until is number =>
-      until !== null && until * 1000 > Date.now());
-    window.clearTimeout(snoozeTimer);
-    if (deadlines.length) {
-      snoozeTimer = window.setTimeout(() => scheduleRefresh(0), Math.min(2_147_000_000, Math.min(...deadlines) * 1000 - Date.now() + 100));
-    }
   }
 
   async function loadMoreMessages() {
     const state = get();
-    if (!state.hasMore || state.loadingMore) return;
+    if (!state.hasMore || state.loadingMore || readyVersion !== listVersion) return;
     const version = listVersion;
     const query = state.searchQuery.trim();
     const accountId = state.accountId === "all" ? null : state.accountId;
@@ -657,7 +696,7 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
       const existingIds = new Set(current.emails.map((m) => m.id));
       const appended = paged.items
         .filter((row) => !existingIds.has(row.id))
-        .map((row) => displayMail(row, cache.get(row.id), query));
+        .map((row) => displayMail(row, cache.get(row.id)));
       set({
         emails: [...current.emails, ...appended],
         totalCount: paged.total,
@@ -665,22 +704,38 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
         loadingMore: false,
       });
     } catch (error) {
-      if (version === listVersion) set({ loadingMore: false });
-      errorToast(error);
+      if (!disposed && version === listVersion) {
+        set({ loadingMore: false });
+        errorToast(error);
+      }
     }
   }
 
   function replaceBody(id: number, value: MessageThread) {
     if (cache.size >= 60 && !cache.has(id)) cache.delete(cache.keys().next().value!);
     cache.set(id, value);
-    set({ emails: get().emails.map((mail) => mail.id === id
-      ? displayMail(value.selected.summary, value, get().searchQuery.trim(), mail) : mail) });
+    set({ emails: get().emails.map((mail) => {
+      if (mail.id !== id) return mail;
+      const rendered = displayMail(value.selected.summary, value, mail);
+      return {
+        ...rendered,
+        folder: mail.folder,
+        unread: mail.unread,
+        starred: mail.starred,
+        snoozedUntil: mail.snoozedUntil,
+      };
+    }) });
   }
 
-  async function loadBody(id: number): Promise<MessageThread> {
-    const value = await tauriInvoke<MessageThread>("fetch_message_body", { messageId: id });
-    replaceBody(id, value);
-    return value;
+  function loadBody(id: number): Promise<MessageThread> {
+    const pending = loadingBodies.get(id);
+    if (pending) return pending;
+    const request = tauriInvoke<MessageThread>("fetch_message_body", { messageId: id }).then((value) => {
+      if (!disposed) replaceBody(id, value);
+      return value;
+    }).finally(() => loadingBodies.delete(id));
+    loadingBodies.set(id, request);
+    return request;
   }
 
   function patchEmail(id: number, patch: Partial<MailThread>) {
@@ -690,6 +745,7 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
   async function markRead(id: number, read: boolean) {
     await tauriInvoke("mark_read", { messageId: id, read });
     patchEmail(id, { unread: !read });
+    scheduleRefresh(0);
   }
 
   async function move(id: number, target: FolderId) {
@@ -737,12 +793,12 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
         set({ proxyUrl });
       }
     }).catch(errorToast);
-    void getAppPreferences().then((appPrefs) => {
-      if (!disposed) set({ appPrefs });
-    }).catch(() => {});
     void listenMailEvents((status) => {
       if (status.phase === "syncing" || status.phase === "retrying") {
         activeSync.add(status.accountId);
+        if (mobileRun?.cancelled && mobileRun.activeId === status.accountId) {
+          void cancelMobileSync(status.accountId).catch(errorToast);
+        }
       } else {
         activeSync.delete(status.accountId);
         const accounts = get().accounts;
@@ -751,22 +807,22 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
         if (account && nextStatus && account.status !== nextStatus) {
           set({ accounts: accounts.map((item) => item.id === account.id ? { ...item, status: nextStatus } : item) });
         }
-        scheduleRefresh();
       }
       set({ syncing: manualSync || activeSync.size > 0 });
     }, ({ accountId, messageIds }) => {
       const account = get().accounts.find((item) => item.id === accountId);
       get().showToast(`${account?.name ?? "邮箱"}收到 ${messageIds.length} 封新邮件`);
-      scheduleRefresh();
-    }).then((dispose) => { if (disposed) dispose(); else unlisten.push(dispose); }).catch(errorToast);
-    if (isMobilePlatform()) {
+    }, () => scheduleRefresh()).then((dispose) => {
+      if (disposed) dispose();
+      else {
+        unlisten.push(dispose);
+        scheduleRefresh(0);
+      }
+    }).catch(errorToast);
+    if (nativeMobile) {
       void listenMobileDeepLink((callbackUrl) => {
-        void completeMobileOAuth(callbackUrl)
-          .then(() => {
-            get().showToast("OAuth2 授权回调已完成");
-            scheduleRefresh(0);
-          })
-          .catch(errorToast);
+        // The account operation reports the final validation result.
+        void completeMobileOAuth(callbackUrl).catch(() => {});
       }).then((dispose) => {
         if (disposed) dispose();
         else unlisten.push(dispose);
@@ -778,12 +834,21 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
     disposed = true;
     unlisten.forEach((dispose) => dispose());
     window.clearTimeout(listTimer);
+    window.clearTimeout(countsTimer);
     window.clearTimeout(snoozeTimer);
   });
 
-  async function markMany(ids: number[]) {
-    if (!ids.length) return;
-    const failures = await tauriInvoke<{ messageId: number; error: string }[]>("mark_messages_read", { messageIds: ids, read: true });
+  async function markMany(ids: number[], allUnread = false) {
+    if (!allUnread && !ids.length) return;
+    const failures = await tauriInvoke<{ messageId: number; error: string }[]>("mark_messages_read", {
+      messageIds: ids, read: true, allUnread,
+    });
+    scheduleRefresh(0);
+    if (allUnread) {
+      get().showToast(failures.length ? `${failures.length} 封未能标为已读 · ${failures[0].error}`
+        : "已将缓存中的全部未读邮件标为已读");
+      return;
+    }
     const failed = new Set(failures.map(({ messageId }) => messageId));
     const succeeded = new Set(ids.filter((id) => !failed.has(id)));
     set({ emails: get().emails.map((mail) => succeeded.has(mail.id) ? { ...mail, unread: false } : mail) });
@@ -795,27 +860,30 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
     setFolder: (folder) => {
       imageRequest = null;
       set({ folder, checkedIds: [], selectedId: null, remoteImagesLoaded: [], remoteImageHtml: null });
-      scheduleRefresh(0);
+      scheduleList(0, true);
     },
     setAccountId: (id) => {
       imageRequest = null;
       set({ accountId: get().accountId === id ? "all" : id, checkedIds: [], selectedId: null,
         remoteImagesLoaded: [], remoteImageHtml: null });
-      scheduleRefresh(0);
+      scheduleList(0, true);
     },
     setSearchQuery: (searchQuery) => {
-      set({ searchQuery, checkedIds: [] });
-      scheduleRefresh(searchQuery.trim() ? 160 : 0);
+      if (searchQuery === get().searchQuery) return;
+      imageRequest = null;
+      set({ searchQuery, checkedIds: [], selectedId: null, remoteImagesLoaded: [], remoteImageHtml: null });
+      scheduleList(searchQuery.trim() ? 160 : 0, true);
     },
     selectEmail: (id) => {
       if (get().selectedId !== id) {
         imageRequest = null;
         set({ selectedId: id, remoteImagesLoaded: [], remoteImageHtml: null });
       }
-      const row = get().emails.find((mail) => mail.id === id);
       void (async () => {
         await loadBody(id);
-        if (row?.unread) await markRead(id, true);
+        if (get().selectedId === id && get().emails.find((mail) => mail.id === id)?.unread) {
+          await markRead(id, true);
+        }
       })().catch(errorToast);
     },
     batchAction: (action) => {
@@ -854,7 +922,10 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
       const row = get().emails.find((mail) => mail.id === id);
       if (!row) return;
       void tauriInvoke("toggle_star", { messageId: id, starred: !row.starred })
-        .then(() => patchEmail(id, { starred: !row.starred })).catch(errorToast);
+        .then(() => {
+          patchEmail(id, { starred: !row.starred });
+          scheduleRefresh(0);
+        }).catch(errorToast);
     },
     toggleUnread: (id) => {
       const row = get().emails.find((mail) => mail.id === id);
@@ -897,7 +968,7 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
       }
     },
     markAllRead: () => {
-      void markMany(get().emails.filter((mail) => mail.unread).map((mail) => mail.id)).catch(errorToast);
+      void markMany([], true).catch(errorToast);
     },
     addAccount: async (input, setupId) => {
       try {
@@ -954,31 +1025,44 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
       if (!accounts.length) { get().showToast("请先添加邮箱账号"); return; }
       manualSync = true;
       set({ syncing: true });
-      if (isMobilePlatform()) {
+      if (nativeMobile) {
         const targets = get().accountId === "all"
           ? accounts.map((a) => a.id)
           : [get().accountId];
+        const run = { activeId: null as string | null, cancelled: false };
+        mobileRun = run;
+        set({ mobileSyncRunning: true });
         void proxyWrite
           .then(async () => {
             let totalNew = 0;
-            let failures = 0;
+            let hasMore = false;
+            const failures: string[] = [];
             for (const id of targets) {
+              if (run.cancelled) break;
+              run.activeId = id;
               try {
                 const res = await syncMobileIncremental(id);
-                totalNew += res.newMessages ?? 0;
-                if (res.error) failures += 1;
-              } catch {
-                failures += 1;
+                totalNew += res.newMessages;
+                hasMore ||= res.hasMore;
+                run.cancelled ||= res.cancelled;
+                if (res.error) failures.push(res.error);
+              } catch (error) {
+                failures.push(ipcError(error));
+              } finally {
+                run.activeId = null;
               }
             }
-            if (failures) get().showToast(`增量同步完成，${failures} 个账号异常`);
+            if (run.cancelled) get().showToast("已取消同步");
+            else if (failures.length) get().showToast(`${failures.length} 个账号同步失败 · ${failures[0]}`);
+            else if (hasMore) get().showToast("已同步一批邮件，稍后可继续同步");
             else get().showToast(totalNew ? `增量同步完成，收到 ${totalNew} 封新邮件` : "已是最新邮件");
             scheduleRefresh(0);
           })
           .catch(errorToast)
           .finally(() => {
+            mobileRun = null;
             manualSync = false;
-            set({ syncing: activeSync.size > 0 });
+            set({ syncing: activeSync.size > 0, mobileSyncRunning: false });
           });
         return;
       }
@@ -993,29 +1077,27 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
       });
     },
     cancelSync: () => {
-      if (!isMobilePlatform()) return;
-      const targets = get().accountId === "all"
-        ? get().accounts.map((a) => a.id)
-        : [get().accountId];
-      for (const id of targets) {
-        void cancelMobileSync(id).catch(() => {});
+      if (!mobileRun || mobileRun.cancelled) return;
+      mobileRun.cancelled = true;
+      if (mobileRun.activeId) {
+        void cancelMobileSync(mobileRun.activeId).catch(errorToast);
       }
-      manualSync = false;
-      set({ syncing: false });
-      get().showToast("已取消同步");
     },
     openCompose: (init) => {
       const version = ++composeVersion;
-      if (init?.draftId) {
-        void tauriInvoke<OutgoingMail>("get_draft", { draftId: init.draftId }).then((saved) => {
-          if (version !== composeVersion) return;
-          set({ composeOpen: true, composeInit: { ...init, fromId: saved.accountId,
+      const draftId = init?.draftId;
+      if (draftId != null) {
+        void tauriInvoke<OutgoingMail>("get_draft", { draftId }).then((saved) => {
+          if (disposed || version !== composeVersion) return;
+          set({ composeOpen: true, composeInit: { ...init, draftId: saved.draftId ?? draftId, fromId: saved.accountId,
             to: saved.to, cc: saved.cc, bcc: saved.bcc, subject: saved.subject, body: saved.body,
             htmlBody: saved.htmlBody ?? saved.html ?? null,
             files: saved.attachments, inlineAttachments: saved.inlineAttachments ?? [],
-            replyToId: saved.replyToId, inReplyTo: saved.inReplyTo,
-            references: saved.references } });
-        }).catch(errorToast);
+            replyToId: saved.replyToId ?? undefined, inReplyTo: saved.inReplyTo,
+            references: saved.references ?? [] } });
+        }).catch((error) => {
+          if (!disposed && version === composeVersion) errorToast(error);
+        });
         return;
       }
       if (init?.replyToId && init.to) {
@@ -1039,9 +1121,18 @@ function desktopActions(set: (state: Partial<MailState>) => void, get: () => Mai
       proxyWrite = write.catch(() => {});
       return write;
     },
-    setAppPreferences: async (patch) => {
-      const saved = await saveAppPreferences(patch);
-      set({ appPrefs: saved });
+    setAppPreferences: (patch) => {
+      const version = ++preferencesVersion;
+      set({ appPrefs: { ...get().appPrefs, ...patch } });
+      const write = preferencesWrite.then(async () => {
+        try {
+          committedPreferences = await saveAppPreferences(patch);
+        } finally {
+          if (!disposed && version === preferencesVersion) set({ appPrefs: committedPreferences });
+        }
+      });
+      preferencesWrite = write.catch(() => {});
+      return write;
     },
     loadMore: loadMoreMessages,
   };

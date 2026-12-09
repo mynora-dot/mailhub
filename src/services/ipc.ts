@@ -100,6 +100,8 @@ export interface MessageSummary {
   folder: string;
   threadKey: string;
   messageId: string | null;
+  inReplyTo: string | null;
+  references: string[];
   replyTo: string | null;
   sender: string;
   senderEmail: string;
@@ -182,6 +184,7 @@ export interface SidebarCounts {
   folders: Record<string, FolderCount>;
   accountUnread: Record<string, number>;
   unreadTotal: number;
+  nextSnoozeAt?: number | null;
 }
 
 export const getAppPreferences = () => tauriInvoke<AppPreferences>("get_app_preferences");
@@ -202,9 +205,36 @@ export const searchEmailsPaged = (args: {
   offset?: number;
 }) => tauriInvoke<PagedMessages>("search_emails_paged", args);
 
+export interface RuleActions {
+  markRead: boolean;
+  star: boolean;
+  archive: boolean;
+  muteNotification: boolean;
+}
+
+export interface MailRule {
+  id: number;
+  name: string;
+  enabled: boolean;
+  accountId: string | null;
+  senderContains: string | null;
+  subjectContains: string | null;
+  actions: RuleActions;
+}
+
+export type RuleInput = Pick<MailRule, "name"> & Partial<Omit<MailRule, "name" | "actions">> & {
+  actions: Partial<RuleActions>;
+};
+
+export const listRules = () => tauriInvoke<MailRule[]>("list_rules");
+export const saveRule = (req: RuleInput) => tauriInvoke<MailRule>("save_rule", { req });
+export const deleteRule = (ruleId: number) => tauriInvoke<void>("delete_rule", { ruleId });
+export const applyRulesNow = (accountId?: string) =>
+  tauriInvoke<{ matched: number; changed: number }>("apply_rules_now", { accountId });
+
 export interface SyncStatus {
   accountId: string;
-  phase: "syncing" | "retrying" | "done" | "auth_error" | "error";
+  phase: "syncing" | "retrying" | "done" | "auth_error" | "error" | "cancelled";
   folder: string | null;
   processed: number;
   total: number;
@@ -226,16 +256,24 @@ export interface NewMailEvent {
 export async function listenMailEvents(
   onStatus: (payload: SyncStatus) => void,
   onNewMail: (payload: NewMailEvent) => void,
+  onMessagesChanged: () => void,
 ): Promise<() => void> {
   const { listen } = await import("@tauri-apps/api/event");
-  const unlistenStatus = await listen<SyncStatus>("mailhub://sync-status", ({ payload }) => onStatus(payload));
-  try {
-    const unlistenMail = await listen<NewMailEvent>("mailhub://new-mail", ({ payload }) => onNewMail(payload));
-    return () => { unlistenStatus(); unlistenMail(); };
-  } catch (error) {
-    unlistenStatus();
-    throw error;
+  const subscriptions = await Promise.allSettled([
+    listen<SyncStatus>("mailhub://sync-status", ({ payload }) => onStatus(payload)),
+    listen<NewMailEvent>("mailhub://new-mail", ({ payload }) => onNewMail(payload)),
+    listen("mailhub://messages-changed", onMessagesChanged),
+  ]);
+  const unlisten = () => {
+    for (const result of subscriptions) if (result.status === "fulfilled") result.value();
+  };
+  for (const result of subscriptions) {
+    if (result.status === "rejected") {
+      unlisten();
+      throw result.reason;
+    }
   }
+  return unlisten;
 }
 
 function toAttachment(file: File): Promise<OutgoingAttachment> {
@@ -291,8 +329,10 @@ export const polishDraft = (body: string) => tauriInvoke<string>("ai_polish", { 
 export interface MobileSyncResult {
   accountId: string;
   newMessages: number;
-  cancelled?: boolean;
-  error?: string | null;
+  processed: number;
+  hasMore: boolean;
+  cancelled: boolean;
+  error: string | null;
 }
 
 export const completeMobileOAuth = (callbackUrl: string) =>
@@ -311,7 +351,8 @@ export async function listenMobileDeepLink(
   return listen<string | string[]>("deep-link://new-url", ({ payload }) => {
     const urls = Array.isArray(payload) ? payload : [payload];
     for (const url of urls) {
-      if (typeof url === "string" && url.startsWith("mailhub://")) {
+      if (typeof url === "string" &&
+          /^(mailhub:\/\/oauth\/callback|com\.googleusercontent\.apps\.[a-z0-9-]+:\/oauth2redirect)\?/i.test(url)) {
         onUrl(url);
       }
     }

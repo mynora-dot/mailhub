@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { Titlebar } from "@/components/Titlebar";
 import { Sidebar } from "@/components/Sidebar";
 import { MailList, useFilteredEmails } from "@/components/MailList";
@@ -6,12 +6,14 @@ import { MailReader } from "@/components/MailReader";
 import { MobileShell } from "@/components/mobile/MobileShell";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { AddAccountModal } from "@/components/modals/AddAccountModal";
-import { ComposeModal } from "@/components/modals/ComposeModal";
 import { CommandPalette } from "@/components/modals/CommandPalette";
 import { SettingsModal } from "@/components/modals/SettingsModal";
 import { PreviewModal } from "@/components/modals/PreviewModal";
 import { ShortcutsModal } from "@/components/modals/ShortcutsModal";
 import { useMailStore } from "@/store/useMailStore";
+
+const ComposeModal = lazy(() => import("@/components/modals/ComposeModal")
+  .then((module) => ({ default: module.ComposeModal })));
 
 export default function App() {
   const theme = useMailStore((s) => s.theme);
@@ -21,6 +23,7 @@ export default function App() {
   const selectedId = useMailStore((s) => s.selectedId);
   const selectEmail = useMailStore((s) => s.selectEmail);
   const openCompose = useMailStore((s) => s.openCompose);
+  const composeOpen = useMailStore((s) => s.composeOpen);
   const moveEmail = useMailStore((s) => s.moveEmail);
   const toggleStar = useMailStore((s) => s.toggleStar);
   const setModal = useMailStore((s) => s.setModal);
@@ -59,7 +62,8 @@ export default function App() {
         return;
       }
 
-      if (inInput) return;
+      if (inInput || (document.activeElement instanceof HTMLElement &&
+          document.activeElement.isContentEditable) || composeOpen) return;
 
       const idx = visibleEmails.findIndex((x) => x.id === selectedId);
       const key = e.key.toLowerCase();
@@ -85,6 +89,7 @@ export default function App() {
             to: current.senderEmail,
             subject: `Re: ${current.subject}`,
             body: `\n\n--- 原始邮件 (${last.sender} · ${last.time}) ---\n${last.body}`,
+            replyToId: current.id,
           });
         }
       }
@@ -97,6 +102,7 @@ export default function App() {
     selectedId,
     selectEmail,
     openCompose,
+    composeOpen,
     moveEmail,
     toggleStar,
     setModal,
@@ -129,7 +135,7 @@ export default function App() {
       )}
 
       <AddAccountModal />
-      <ComposeModal />
+      {composeOpen && <Suspense fallback={null}><ComposeModal /></Suspense>}
       <CommandPalette />
       <SettingsModal />
       <PreviewModal />

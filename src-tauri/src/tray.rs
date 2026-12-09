@@ -1,5 +1,6 @@
 use crate::{
     core::Core,
+    db::Database,
     error::{Error, Result},
     sync,
 };
@@ -45,6 +46,10 @@ fn tray_text(count: u64) -> String {
     format!("MailHub · {count} 封未读")
 }
 
+pub(crate) fn unread_text(db: &Database) -> Result<String> {
+    db.unread_count().map(tray_text)
+}
+
 pub fn install(app: &App, core: Arc<Core>) -> tauri::Result<()> {
     let state = Arc::new(TrayState::default());
     app.manage(state.clone());
@@ -66,7 +71,7 @@ pub fn install(app: &App, core: Arc<Core>) -> tauri::Result<()> {
             }
         }
     });
-    let text = tray_text(core.db.unread_count().unwrap_or_default());
+    let text = unread_text(&core.db).unwrap_or_else(|_| tray_text(0));
     let show = MenuItem::with_id(app, "show_main", "显示主窗口", true, None::<&str>)?;
     let sync_now = MenuItem::with_id(app, "sync_now", "立即同步所有邮箱", true, None::<&str>)?;
     let exit = MenuItem::with_id(app, "exit", "退出 MailHub", true, None::<&str>)?;
@@ -120,8 +125,7 @@ pub fn install(app: &App, core: Arc<Core>) -> tauri::Result<()> {
         loop {
             state.unread.notified().await;
             tokio::time::sleep(Duration::from_millis(250)).await;
-            if let Ok(count) = core.db.unread_count() {
-                let text = tray_text(count);
+            if let Ok(text) = unread_text(&core.db) {
                 let _ = tray.set_tooltip(Some(&text));
                 #[cfg(target_os = "linux")]
                 let _ = unread_label.set_text(text);

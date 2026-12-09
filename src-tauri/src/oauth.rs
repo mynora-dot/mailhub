@@ -361,7 +361,7 @@ mod mobile_platform {
     use std::sync::Mutex;
     use tauri::App;
     use tauri_plugin_deep_link::DeepLinkExt;
-    use tokio::sync::oneshot;
+    use tokio::sync::{oneshot, watch};
 
     struct Pending {
         config: Config,
@@ -373,8 +373,22 @@ mod mobile_platform {
         result: oneshot::Sender<Result<Tokens>>,
     }
 
+    type Receipt = Option<std::result::Result<(), String>>;
+
+    struct Completion {
+        fingerprint: [u8; 32],
+        expiry: Instant,
+        receipt: watch::Receiver<Receipt>,
+    }
+
     #[derive(Default)]
-    struct Callbacks(Mutex<Option<Pending>>);
+    struct CallbackState {
+        pending: Option<Pending>,
+        completion: Option<Completion>,
+    }
+
+    #[derive(Default)]
+    struct Callbacks(Mutex<CallbackState>);
 
     fn redirect(config: &Config) -> Result<String> {
         match config.provider {
@@ -419,17 +433,24 @@ mod mobile_platform {
         let (result, receiver) = oneshot::channel();
         let callbacks = app.state::<Callbacks>();
         {
-            let mut pending = callbacks
+            let mut callbacks = callbacks
                 .0
                 .lock()
                 .map_err(|_| Error::invalid("OAuth 回调不可用"))?;
-            if pending
+            if callbacks
+                .pending
                 .as_ref()
                 .is_some_and(|p| !p.result.is_closed() && p.expiry > Instant::now())
+                || callbacks.completion.as_ref().is_some_and(|c| {
+                    c.expiry > Instant::now()
+                        && c.receipt.has_changed().is_ok()
+                        && c.receipt.borrow().is_none()
+                })
             {
                 return Err(Error::invalid("另一项 OAuth 授权正在等待浏览器回调"));
             }
-            *pending = Some(Pending {
+            callbacks.completion = None;
+            callbacks.pending = Some(Pending {
                 config,
                 redirect,
                 route: route.clone(),
@@ -448,9 +469,9 @@ mod mobile_platform {
         } else {
             Err(Error::invalid("无法打开系统浏览器进行授权"))
         };
-        if let Ok(mut pending) = callbacks.0.lock() {
-            if pending.as_ref().is_some_and(|p| p.state == state) {
-                pending.take();
+        if let Ok(mut callbacks) = callbacks.0.lock() {
+            if callbacks.pending.as_ref().is_some_and(|p| p.state == state) {
+                callbacks.pending.take();
             }
         }
         result
@@ -463,43 +484,71 @@ mod mobile_platform {
         let url =
             Url::parse(callback_url).map_err(|_| Error::invalid("移动端 OAuth 回调地址无效"))?;
         let callbacks = app.state::<Callbacks>();
-        let (pending, code) = {
-            let mut entry = callbacks
+        // Native and WebView listeners receive the same URL. Only the first
+        // listener claims the verifier; both callers wait for the same result.
+        let fingerprint = Sha256::digest(url.as_str()).into();
+        let (mut receipt, redeem) = {
+            let mut callbacks = callbacks
                 .0
                 .lock()
                 .map_err(|_| Error::invalid("OAuth 回调不可用"))?;
-            let pending = entry
+            if let Some(completion) = callbacks
+                .completion
                 .as_ref()
-                .filter(|p| !p.result.is_closed() && p.expiry > Instant::now())
-                .ok_or_else(|| Error::invalid("没有等待中的 OAuth 授权，请重新发起"))?;
-            let code = mobile_callback(&url, &pending.redirect, &pending.state)?;
-            (
-                entry.take().expect("pending callback checked while locked"),
-                code,
-            )
-        };
-        let result = match code {
-            Some(code) => {
-                redeem_code(
-                    &pending.config,
-                    &pending.route,
-                    &code,
-                    &pending.verifier,
-                    &pending.redirect,
-                )
-                .await
+                .filter(|c| c.expiry > Instant::now() && c.fingerprint == fingerprint)
+            {
+                (completion.receipt.clone(), None)
+            } else {
+                let pending = callbacks
+                    .pending
+                    .as_ref()
+                    .filter(|p| !p.result.is_closed() && p.expiry > Instant::now())
+                    .ok_or_else(|| Error::invalid("没有等待中的 OAuth 授权，请重新发起"))?;
+                let code = mobile_callback(&url, &pending.redirect, &pending.state)?;
+                let (sender, receipt) = watch::channel(None);
+                callbacks.completion = Some(Completion {
+                    fingerprint,
+                    expiry: pending.expiry,
+                    receipt: receipt.clone(),
+                });
+                let pending = callbacks
+                    .pending
+                    .take()
+                    .expect("verified under callback lock");
+                (receipt, Some((sender, pending, code)))
             }
-            None => Err(Error::Auth("浏览器中的 OAuth 授权未完成".into())),
         };
-        let completion = result
-            .as_ref()
-            .map(|_| ())
-            .map_err(|e| Error::invalid(e.to_string()));
-        pending
-            .result
-            .send(result)
-            .map_err(|_| Error::invalid("移动端 OAuth 授权已过期"))?;
-        completion
+        if let Some((sender, pending, code)) = redeem {
+            tauri::async_runtime::spawn(async move {
+                let result = match code {
+                    Some(code) => {
+                        redeem_code(
+                            &pending.config,
+                            &pending.route,
+                            &code,
+                            &pending.verifier,
+                            &pending.redirect,
+                        )
+                        .await
+                    }
+                    None => Err(Error::Auth("浏览器中的 OAuth 授权未完成".into())),
+                };
+                let completion = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+                let completion = if pending.result.send(result).is_ok() {
+                    completion
+                } else {
+                    Err("移动端 OAuth 授权已过期".to_owned())
+                };
+                sender.send_replace(Some(completion));
+            });
+        }
+        let completion = receipt
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| Error::invalid("移动端 OAuth 回调已中断"))?
+            .clone()
+            .expect("receipt has been completed");
+        completion.map_err(Error::invalid)
     }
 }
 
